@@ -375,7 +375,10 @@ int stitch_run(const StitchJob *j, char *err, int errn, double *dur)
             if (r < 0) FAIL("The sound file seems damaged");
             if (r == 0) {
                 adone = 1;
-                if (!a.real) FAIL("No sound came out of that file");
+                if (!a.real) {
+                    if (j->offset_ms < 0) FAIL("The nudge cut off the whole sound: move it back toward 0");
+                    FAIL("No sound came out of that file");
+                }
                 if (j->fit != FIT_VIDEO) vend = (double)a.pushed / a.rate;
             }
         }

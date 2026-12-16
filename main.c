@@ -18,7 +18,7 @@
 #include "log.h"
 #include "stitch.h"
 
-#define VERSION "0.1.0"
+#define VERSION "0.1.1"
 
 enum { B_UP, B_DOWN, B_LEFT, B_RIGHT, B_A, B_B, B_X, B_Y,
        B_L1, B_R1, B_L2, B_R2, B_START, B_SELECT, B_MENU, B_COUNT };
@@ -103,6 +103,10 @@ static void load_pad(void)
 }
 
 /* ---------- the files on the card ---------- */
+
+enum { TAB_VIDEO, TAB_SOUND, TAB_SAVE, TAB_COUNT };
+static const char *TAB_NAME[TAB_COUNT] = { "VIDEO", "SOUND", "SAVE" };
+static int tab, row[TAB_COUNT];
 
 typedef struct { char *path, *name, *folder; time_t when; int probed; Probe p; } Item;
 #define MAX_ITEMS 600
@@ -218,6 +222,7 @@ static void probe_stop(void)
 static char pick_v[900], pick_a[900];
 static Probe pick_vp, pick_ap;
 
+static void set_want(void);
 static void scan(void)
 {
     probe_stop();
@@ -231,6 +236,9 @@ static void scan(void)
     qsort(vids, nvids, sizeof(Item), newest_first);
     qsort(auds, nauds, sizeof(Item), newest_first);
     nlog("looked through %s: %d videos, %d sounds (%.1f s)", search_dir, nvids, nauds, clock_now() - t0);
+    if (row[TAB_VIDEO] >= nvids) row[TAB_VIDEO] = nvids ? nvids - 1 : 0;
+    if (row[TAB_SOUND] >= nauds) row[TAB_SOUND] = nauds ? nauds - 1 : 0;
+    set_want();
     probe_running = 1;
     if (pthread_create(&prober, NULL, probe_run, NULL) != 0) { probe_running = 0; prober = 0; }
 }
@@ -298,9 +306,6 @@ static void job_tick(void)
 
 /* ---------- the screen state ---------- */
 
-enum { TAB_VIDEO, TAB_SOUND, TAB_SAVE, TAB_COUNT };
-static const char *TAB_NAME[TAB_COUNT] = { "VIDEO", "SOUND", "SAVE" };
-static int tab, row[TAB_COUNT];
 enum { S_LENGTH, S_NUDGE, S_GO, S_COUNT };
 
 static void set_want(void)
@@ -343,8 +348,7 @@ static void press(int b, int rep)
     }
     if (job.busy == 2) {                              /* the result: any button closes it */
         if (!rep && (b == B_A || b == B_B || b == B_START)) {
-            if (job.ok) scan();                       /* (the card changed) */
-            job.busy = 0;
+            job.busy = 0;                             /* (finished videos aren't in the lists, so no new look needed) */
         }
         return;
     }
