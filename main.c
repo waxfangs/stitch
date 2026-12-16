@@ -17,8 +17,11 @@
 #include "hud.h"
 #include "log.h"
 #include "stitch.h"
+#include "still.h"
+#include "play.h"
+#include "volkeys.h"
 
-#define VERSION "0.1.1"
+#define VERSION "0.2.0"
 
 enum { B_UP, B_DOWN, B_LEFT, B_RIGHT, B_A, B_B, B_X, B_Y,
        B_L1, B_R1, B_L2, B_R2, B_START, B_SELECT, B_MENU, B_COUNT };
@@ -222,10 +225,90 @@ static void probe_stop(void)
 static char pick_v[900], pick_a[900];
 static Probe pick_vp, pick_ap;
 
+/* ---------- a still of the highlighted video ---------- */
+
+#define STILL_W 302                 /* its place on the screen, in units */
+#define STILL_H 226
+#define NSTILLS 24                  /* the last ones seen are kept, so going back is instant */
+typedef struct { char path[900], why[60]; GLuint tex; int w, h; } Still;
+static Still stills[NSTILLS];
+static int still_next;
+static struct { pthread_t th; int busy; volatile int done, quit; char path[900], why[60]; int maxw, maxh, ok, w, h; uint8_t *px; } sj;
+
+static void *still_run(void *arg)
+{
+    (void)arg;
+    sj.ok = still_make(sj.path, sj.maxw, sj.maxh, sj.px, &sj.w, &sj.h, &sj.quit, sj.why, sizeof(sj.why));
+    __atomic_store_n(&sj.done, 1, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+static Still *still_for(const char *path)
+{
+    for (int i = 0; i < NSTILLS; i++) if (stills[i].path[0] && !strcmp(stills[i].path, path)) return &stills[i];
+    return NULL;
+}
+
+static void still_collect(int give_up)
+{
+    if (!sj.busy) return;
+    if (give_up) sj.quit = 1;
+    else if (!__atomic_load_n(&sj.done, __ATOMIC_ACQUIRE)) return;
+    pthread_join(sj.th, NULL);
+    sj.busy = 0;
+    if (!sj.quit) {
+        Still *s = &stills[still_next];
+        still_next = (still_next + 1) % NSTILLS;
+        snprintf(s->path, sizeof(s->path), "%s", sj.path);
+        snprintf(s->why, sizeof(s->why), "%s", sj.why);
+        s->w = s->h = 0;
+        if (sj.ok) {
+            if (!s->tex) glGenTextures(1, &s->tex);
+            glBindTexture(GL_TEXTURE_2D, s->tex);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, sj.w, sj.h, 0, GL_RGBA, GL_UNSIGNED_BYTE, sj.px);
+            s->w = sj.w; s->h = sj.h;
+        }
+    }
+    free(sj.px);
+    sj.px = NULL;
+}
+
+static void still_forget(void)      /* the card may have changed */
+{
+    still_collect(1);
+    for (int i = 0; i < NSTILLS; i++) stills[i].path[0] = 0;
+}
+
+/* makes the highlighted video's still, once you stop on it for a moment */
+static void still_tick(double now, int wanted, float scale)
+{
+    static int was = -1;
+    static double since;
+    int r = row[TAB_VIDEO];
+    if (r != was) { was = r; since = now; }
+    const char *p = wanted && r < nvids ? vids[r].path : NULL;
+    if (sj.busy && (!p || strcmp(p, sj.path))) sj.quit = 1;       /* moved on: don't finish it */
+    still_collect(0);
+    if (sj.busy || !p || now - since < .15 || still_for(p)) return;
+    sj.maxw = (int)(STILL_W * scale); sj.maxh = (int)(STILL_H * scale);
+    if (!(sj.px = malloc((size_t)sj.maxw * sj.maxh * 4))) return;
+    snprintf(sj.path, sizeof(sj.path), "%s", p);
+    sj.done = sj.quit = 0;
+    sj.busy = pthread_create(&sj.th, NULL, still_run, NULL) == 0;
+    if (!sj.busy) { free(sj.px); sj.px = NULL; }
+}
+
 static void set_want(void);
 static void scan(void)
 {
     probe_stop();
+    still_forget();
+    play_stop();
     for (int i = 0; i < nvids; i++) { free(vids[i].path); free(vids[i].name); free(vids[i].folder); }
     for (int i = 0; i < nauds; i++) { free(auds[i].path); free(auds[i].name); free(auds[i].folder); }
     nvids = nauds = 0;
@@ -276,6 +359,7 @@ static void start_save(void)
     if (job.busy == 1) return;
     if (!pick_v[0]) { say("Pick a video first"); return; }
     if (!pick_a[0]) { say("Pick a sound first"); return; }
+    play_stop();
     mkdir(out_dir, 0755);
     int n;
     for (n = 1; n < 10000; n++) {
@@ -329,6 +413,30 @@ static void picks_tick(void)
     for (int i = 0; i < nvids; i++) if (vids[i].probed && !strcmp(vids[i].path, pick_v)) pick_vp = vids[i].p;
     for (int i = 0; i < nauds; i++) if (auds[i].probed && !strcmp(auds[i].path, pick_a)) pick_ap = auds[i].p;
     pthread_mutex_unlock(&mu);
+}
+
+/* X on the SOUND page: hear it, or stop */
+static void listen(void)
+{
+    if (!nauds) return;
+    Item *it = &auds[row[TAB_SOUND]];
+    if (play_on()) { play_stop(); return; }
+    pthread_mutex_lock(&mu);
+    int bad = it->probed && !it->p.ok;
+    pthread_mutex_unlock(&mu);
+    if (bad) { say("Can't play that one: %s", it->p.desc); return; }
+    char err[100];
+    if (!play_start(it->path, err, sizeof(err))) say("%s", err);
+}
+
+/* it only plays while its file is the highlighted one */
+static void listen_tick(double now)
+{
+    char err[100];
+    if (play_on() && (tab != TAB_SOUND || job.busy || !nauds || strcmp(play_path(), auds[row[TAB_SOUND]].path))) play_stop();
+    if (play_tick(err, sizeof(err))) say("%s", err);
+    int steps = volkeys_poll(now);       /* always read, so old presses don't pile up */
+    if (steps && play_on_adapter()) say("Volume %d%%", play_volume(steps));
 }
 
 static void nudge(int by)
@@ -393,7 +501,11 @@ static void press(int b, int rep)
         }
         break;
     case B_B: if (!rep && tab > 0) tab--; break;
-    case B_X: if (!rep && tab == TAB_SAVE) { offset_ms = 0; say("Nudge back to 0"); } break;
+    case B_X:
+        if (rep) break;
+        if (tab == TAB_SAVE) { offset_ms = 0; say("Nudge back to 0"); }
+        else if (tab == TAB_SOUND) listen();
+        break;
     case B_Y: if (!rep && tab != TAB_SAVE) { scan(); say("Looked through the card again: %d videos, %d sounds", nvids, nauds); } break;
     case B_START: if (!rep) start_save(); break;
     }
@@ -513,7 +625,7 @@ static void mmss(char *b, int n, double s)
 
 static const char *base(const char *p) { const char *s = strrchr(p, '/'); return s ? s + 1 : p; }
 
-static void draw_list(float W, Item *list, int n, int r, const char *pick, uint32_t mark, const char *letter, const char *empty1, const char *empty2)
+static void draw_list(float W, int isv, Item *list, int n, int r, const char *pick, uint32_t mark, const char *letter, const char *empty1, const char *empty2)
 {
     char b[1000];
     float lx = 24, lw = W - 48 - 340, rh = 40, sx = W - 24 - 316;
@@ -551,7 +663,20 @@ static void draw_list(float W, Item *list, int n, int r, const char *pick, uint3
     /* about the highlighted one */
     Item *it = &list[r];
     float y = 84;
-    F(sx - 14, 74, 330, 300, C_LINE);
+    F(sx - 14, 74, 330, isv ? 470 : 372, C_LINE);
+    if (isv) {
+        Still *s = still_for(it->path);
+        float bx = sx;
+        R(bx, y, STILL_W, STILL_H, 0x000000ff);
+        if (s && s->w) {
+            float w = s->w / K, h = s->h / K;
+            hud_image(s->tex, (int)((bx + (STILL_W - w) / 2) * K), (int)((y + (STILL_H - h) / 2) * K), s->w, s->h);
+        } else {
+            const char *m = s ? s->why : "...";
+            T(bx + (STILL_W - TW(17, m)) / 2, y + STILL_H / 2 - 10, 17, C_DIM, m);
+        }
+        y += STILL_H + 16;
+    }
     snprintf(b, sizeof(b), "%s", it->name); fit_text(b, 20, 300); T(sx, y, 20, C_WHITE, b); y += 36;
     if (it->probed) {
         mmss(b, sizeof(b), it->p.dur); T(sx, y, 34, it->p.ok ? C_AMBER : C_DIM, b); y += 52;
@@ -568,6 +693,19 @@ static void draw_list(float W, Item *list, int n, int r, const char *pick, uint3
     if ((int)strlen(shown) > room) snprintf(sh, sizeof(sh), "..%s", shown + strlen(shown) - room + 2);   /* keep the end */
     else snprintf(sh, sizeof(sh), "%s", shown);
     T(sx, y, 17, C_TEXT, sh);
+    if (!isv) {
+        int me = play_on() && !strcmp(play_path(), it->path);
+        y = 336;
+        if (me) {
+            double d = it->probed ? it->p.dur : 0, at = play_pos();
+            float part = d > 0 ? (float)(at / d) : 0;
+            if (part > 1) part = 1;
+            R(sx, y, STILL_W, 12, 0x1c1c20ff);
+            R(sx, y, STILL_W * part, 12, C_TEAL);
+            mmss(b, sizeof(b), at < .5 ? .01 : at); TR(sx + STILL_W, y + 30, 20, C_TEAL, b);
+        } else R(sx, y, STILL_W, 1, C_LINE);
+        if (!it->probed || it->p.ok) T(sx, y + 30, 20, me ? C_TEAL : C_TEXT, me ? "X  stop" : "X  listen");
+    }
     pthread_mutex_unlock(&mu);
 }
 
@@ -690,16 +828,17 @@ static void draw(int sw, int sh, double now)
     if (tab == TAB_SOUND) { snprintf(b, sizeof(b), "%d sounds", nauds); TR(W - 24, 19, 18, C_DIM, b); }
 
     if (tab == TAB_VIDEO)
-        draw_list(W, vids, nvids, row[tab], pick_v, C_TEAL, "V", "No videos found on the card",
+        draw_list(W, 1, vids, nvids, row[tab], pick_v, C_TEAL, "V", "No videos found on the card",
                   "Raster's recordings and any MP4 or MOV on the SD card show up here.");
     else if (tab == TAB_SOUND)
-        draw_list(W, auds, nauds, row[tab], pick_a, C_AMBER, "S", "No sounds found on the card",
+        draw_list(W, 0, auds, nauds, row[tab], pick_a, C_AMBER, "S", "No sounds found on the card",
                   "Copy WAV, AIFF, MP3, M4A or FLAC files anywhere on the SD card.");
     else draw_save(W);
 
     R(0, 700, W, 68, C_PANEL); R(0, 700, W, 1, C_LINE);
     const char *hint = tab == TAB_SAVE ? "L1/R1 pages   up/down choose   left/right change   B back"
-                                       : "A choose   L1/R1 pages   Y look again   left/right jump";
+                     : tab == TAB_SOUND ? "A choose   X listen   L1/R1 pages   Y look again   left/right jump"
+                                        : "A choose   L1/R1 pages   Y look again   left/right jump";
     T(24, 722, 20, C_TEXT, hint);
     TR(W - 24, 725, 16, C_DIM, "hold L2+R2 to quit");
     if (job.busy) draw_job(W);
@@ -729,14 +868,27 @@ static void tap(int b) { press(b, 0); release(b); }
 static void test_tick(int fr, int sw, int sh)
 {
     static int wait_result;
+    char b[40];
+    if (getenv("STITCH_TOUR")) {       /* look at every video, hear every sound, stop some early */
+        int n = fr / 60;
+        if (fr % 60 == 50 && n < nvids) { snprintf(b, sizeof(b), "v%02d", n); test_shot(sw, sh, b); tap(B_DOWN); }
+        if (fr == nvids * 60) { tap(B_R1); row[TAB_SOUND] = 0; }
+        int a = fr - nvids * 60;
+        if (a > 0 && a % 120 == 10) tap(B_X);
+        if (a > 0 && a % 120 == 70) { snprintf(b, sizeof(b), "a%02d", a / 120); test_shot(sw, sh, b); }
+        if (a > 0 && a % 120 == 110) { if (a / 120 + 1 >= nauds) running = 0; else tap(B_DOWN); }
+        return;
+    }
     switch (fr) {
-    case 30: test_shot(sw, sh, "1-video"); tap(B_DOWN); tap(B_A); break;
-    case 40: tap(B_DOWN); break;
-    case 60: test_shot(sw, sh, "2-sound"); tap(B_A); break;
-    case 70: tap(B_DOWN); for (int i = 0; i < 25; i++) tap(B_RIGHT); break;
-    case 80: test_shot(sw, sh, "3-save"); tap(B_UP); tap(B_RIGHT); tap(B_DOWN); tap(B_DOWN); break;
-    case 90: test_shot(sw, sh, "4-save-loop"); tap(B_A); break;
-    case 91: test_shot(sw, sh, "5-saving"); wait_result = 1; break;
+    case 60: test_shot(sw, sh, "1-video"); tap(B_DOWN); tap(B_A); break;
+    case 70: tap(B_X); break;
+    case 130: test_shot(sw, sh, "2-sound-playing"); tap(B_DOWN); break;
+    case 150: test_shot(sw, sh, "2-sound"); tap(B_X); break;
+    case 160: tap(B_A); break;
+    case 170: tap(B_DOWN); for (int i = 0; i < 25; i++) tap(B_RIGHT); break;
+    case 180: test_shot(sw, sh, "3-save"); tap(B_UP); tap(B_RIGHT); tap(B_DOWN); tap(B_DOWN); break;
+    case 190: test_shot(sw, sh, "4-save-loop"); tap(B_A); break;
+    case 191: test_shot(sw, sh, "5-saving"); wait_result = 1; break;
     }
     if (wait_result && job.busy == 2) { test_shot(sw, sh, "6-saved"); wait_result = 0; running = 0; }
     if (fr > 3000) running = 0;
@@ -755,6 +907,7 @@ int main(int argc, char **argv)
     setvbuf(stdout, NULL, _IOLBF, 0);
     nlog_open("stitch-log.txt");
     nlog("STITCH %s", VERSION);
+    stitch_quiet();
     load_config();
     if (!search_dir[0]) {
         struct stat st;
@@ -797,6 +950,7 @@ int main(int argc, char **argv)
             else joy = SDL_JoystickOpen(i);
         }
     }
+    volkeys_open();
     scan();
     set_want();
 
@@ -838,6 +992,7 @@ int main(int argc, char **argv)
                 if (e.jaxis.axis == raw_l2_axis) trigger(B_L2, e.jaxis.value);
                 if (e.jaxis.axis == raw_r2_axis) trigger(B_R2, e.jaxis.value);
                 break;
+            case SDL_AUDIODEVICEREMOVED: if (!e.adevice.iscapture) play_unplugged(e.adevice.which); break;
             case SDL_JOYDEVICEADDED: if (!pad && !joy) joy = SDL_JoystickOpen(e.jdevice.which); break;
             case SDL_CONTROLLERDEVICEADDED:
                 if (!pad && !pad_learned) { pad = SDL_GameControllerOpen(e.cdevice.which); if (pad && joy) { SDL_JoystickClose(joy); joy = NULL; } }
@@ -848,6 +1003,8 @@ int main(int argc, char **argv)
         repeats(now);
         job_tick();
         picks_tick();
+        listen_tick(now);
+        still_tick(now, tab == TAB_VIDEO && !job.busy, sh / 768.f);
         draw(sw, sh, now);
 #ifdef STITCH_TEST
         { static int tf; test_tick(++tf, sw, sh); }
@@ -859,6 +1016,9 @@ int main(int argc, char **argv)
 
     if (job.busy == 1) { job.cancel = 1; pthread_join(job.th, NULL); }
     probe_stop();
+    play_stop();
+    still_collect(1);
+    volkeys_close();
     if (pad) SDL_GameControllerClose(pad);
     if (joy) SDL_JoystickClose(joy);
     SDL_GL_DeleteContext(ctx);

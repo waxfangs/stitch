@@ -6,8 +6,8 @@ ifeq ($(shell uname -m),aarch64)
 CFLAGS += -mcpu=cortex-a53
 endif
 FF  ?= third/ffmpeg-arm64
-SRC  = main.c stitch.c hud.c gl.c log.c
-FFLIBS = $(FF)/lib/libavformat.a $(FF)/lib/libavcodec.a $(FF)/lib/libswresample.a $(FF)/lib/libavutil.a
+SRC  = main.c stitch.c still.c play.c volkeys.c hud.c gl.c log.c
+FFLIBS = $(FF)/lib/libavformat.a $(FF)/lib/libavcodec.a $(FF)/lib/libswresample.a $(FF)/lib/libswscale.a $(FF)/lib/libavutil.a
 
 stitch: $(SRC) $(wildcard *.h)
 > $(CC) $(CFLAGS) $(shell sdl2-config --cflags) -I$(FF)/include -o $@ $(SRC) $(FFLIBS) $(shell sdl2-config --libs) -ldl -lpthread -lm

@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdint.h>
+#include <stdarg.h>
 #include <math.h>
 #include <unistd.h>
 #include <libavformat/avformat.h>
@@ -11,21 +12,37 @@
 #include <libavutil/opt.h>
 #include <libswresample/swresample.h>
 #include "stitch.h"
+#include "still.h"
 
 #define FAIL(...) do { snprintf(err, errn, __VA_ARGS__); goto done; } while (0)
 
-static void quiet(void)
+/* FFmpeg's real problems go in launch-log.txt; open_copy's refusals aren't one */
+static void ff_log(void *p, int level, const char *fmt, va_list ap)
 {
-    static int once;
-    if (!once) { once = 1; av_log_set_level(AV_LOG_ERROR); }
+    if (level > AV_LOG_ERROR || strstr(fmt, "whitelist")) return;
+    av_log_default_callback(p, level, fmt, ap);
+}
+void stitch_quiet(void) { av_log_set_level(AV_LOG_ERROR); av_log_set_callback(ff_log); }
+
+/* opens a video to copy it. Reading its details may decode a picture or two (Raster's
+ * MPEG-4 files need that: their size isn't in the file's header). A 4K one would take a
+ * lot of memory, and its header does say: there, no decoder is started. */
+static int open_copy(AVFormatContext **f, const char *path)
+{
+    if (avformat_open_input(f, path, NULL, NULL) < 0) return 0;
+    for (unsigned i = 0; i < (*f)->nb_streams; i++) {
+        AVCodecParameters *c = (*f)->streams[i]->codecpar;
+        if (c->codec_type == AVMEDIA_TYPE_VIDEO && (long long)c->width * c->height > STILL_MAX_PIXELS && !(*f)->codec_whitelist)
+            (*f)->codec_whitelist = av_strdup("none");
+    }
+    return 1;
 }
 
 void stitch_probe(const char *path, int video, Probe *p)
 {
-    quiet();
     memset(p, 0, sizeof(*p));
     AVFormatContext *f = NULL;
-    if (avformat_open_input(&f, path, NULL, NULL) < 0) { snprintf(p->desc, sizeof(p->desc), "can't open"); return; }
+    if (video ? !open_copy(&f, path) : avformat_open_input(&f, path, NULL, NULL) < 0) { snprintf(p->desc, sizeof(p->desc), "can't open"); return; }
     if (avformat_find_stream_info(f, NULL) < 0) { snprintf(p->desc, sizeof(p->desc), "can't read"); goto out; }
     if (f->duration > 0) p->dur = f->duration / (double)AV_TIME_BASE;
     int i = av_find_best_stream(f, video ? AVMEDIA_TYPE_VIDEO : AVMEDIA_TYPE_AUDIO, -1, -1, NULL, 0);
@@ -67,7 +84,7 @@ typedef struct {
 static int vid_open(Vid *v)
 {
     avformat_close_input(&v->f);
-    if (avformat_open_input(&v->f, v->path, NULL, NULL) < 0) return 0;
+    if (!open_copy(&v->f, v->path)) return 0;
     if (avformat_find_stream_info(v->f, NULL) < 0) return 0;
     v->si = av_find_best_stream(v->f, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
     return v->si >= 0;
@@ -308,7 +325,6 @@ static void aud_close(Aud *a)
 
 int stitch_run(const StitchJob *j, char *err, int errn, double *dur)
 {
-    quiet();
     int ok = 0, opened = 0;
     char tmp[700];
     snprintf(tmp, sizeof(tmp), "%s.part", j->out);
@@ -324,6 +340,7 @@ int stitch_run(const StitchJob *j, char *err, int errn, double *dur)
     if (avformat_query_codec(av_guess_format("mp4", NULL, NULL), vp->codec_id, FF_COMPLIANCE_NORMAL) != 1)
         FAIL("This video (%s) can't be copied into an MP4", avcodec_get_name(vp->codec_id));
     if (!vid_measure(&v)) FAIL("The video seems to be empty");
+    vp = v.f->streams[v.si]->codecpar;      /* measuring opened the file again: the old details are gone */
     AVRational vtb = v.f->streams[v.si]->time_base;
     double vlen = v.len * av_q2d(vtb);
 

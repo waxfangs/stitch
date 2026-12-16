@@ -17,12 +17,18 @@ static const char *HFS =
     "void main(){ float a = v_tc.x < 0.0 ? 1.0 : texture2D(u_font, v_tc).a;\n"
     "  gl_FragColor = vec4(v_col.rgb, v_col.a * a); }\n";
 
+static const char *IFS =
+    "precision mediump float;\n"
+    "uniform sampler2D u_font;\n"
+    "varying vec2 v_tc; varying vec4 v_col;\n"
+    "void main(){ gl_FragColor = vec4(texture2D(u_font, v_tc).rgb, 1.0) * v_col; }\n";
+
 #define FONT_EM 26.f        /* text size that draws the font at its own size */
 #define MAXV 24000
 typedef struct { float x, y, u, v, r, g, b, a; } V;
 static V vb[MAXV];
 static int nv;
-static GLuint hprog, htex, hbuf;
+static GLuint hprog, iprog, htex, hbuf;
 static int sw, sh;
 
 static GLuint sh_compile(GLenum t, const char *s)
@@ -35,20 +41,27 @@ static GLuint sh_compile(GLenum t, const char *s)
     return ok ? o : 0;
 }
 
+static GLuint program(const char *fs)
+{
+    GLuint v = sh_compile(GL_VERTEX_SHADER, HVS), f = sh_compile(GL_FRAGMENT_SHADER, fs);
+    if (!v || !f) return 0;
+    GLuint p = glCreateProgram();
+    glAttachShader(p, v);
+    glAttachShader(p, f);
+    glBindAttribLocation(p, 0, "a_pos");
+    glBindAttribLocation(p, 1, "a_tc");
+    glBindAttribLocation(p, 2, "a_col");
+    glLinkProgram(p);
+    GLint ok = 0;
+    glGetProgramiv(p, GL_LINK_STATUS, &ok);
+    return ok ? p : 0;
+}
+
 int hud_init(void)
 {
-    GLuint v = sh_compile(GL_VERTEX_SHADER, HVS), f = sh_compile(GL_FRAGMENT_SHADER, HFS);
-    if (!v || !f) return 0;
-    hprog = glCreateProgram();
-    glAttachShader(hprog, v);
-    glAttachShader(hprog, f);
-    glBindAttribLocation(hprog, 0, "a_pos");
-    glBindAttribLocation(hprog, 1, "a_tc");
-    glBindAttribLocation(hprog, 2, "a_col");
-    glLinkProgram(hprog);
-    GLint ok = 0;
-    glGetProgramiv(hprog, GL_LINK_STATUS, &ok);
-    if (!ok) return 0;
+    hprog = program(HFS);
+    iprog = program(IFS);
+    if (!hprog || !iprog) return 0;
     glGenTextures(1, &htex);
     glBindTexture(GL_TEXTURE_2D, htex);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
@@ -97,18 +110,18 @@ float hud_text(float x, float y, float size, uint32_t c, const char *s)
     return x - x0;
 }
 
-void hud_end(void)
+static void flush(GLuint prog, GLuint tex)
 {
     if (!nv) return;
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glViewport(0, 0, sw, sh);
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-    glUseProgram(hprog);
-    glUniform2f(glGetUniformLocation(hprog, "u_scr"), (float)sw, (float)sh);
+    glUseProgram(prog);
+    glUniform2f(glGetUniformLocation(prog, "u_scr"), (float)sw, (float)sh);
     glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, htex);
-    glUniform1i(glGetUniformLocation(hprog, "u_font"), 0);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glUniform1i(glGetUniformLocation(prog, "u_font"), 0);
     glBindBuffer(GL_ARRAY_BUFFER, hbuf);
     glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(nv * sizeof(V)), vb, GL_STREAM_DRAW);
     glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(V), (void *)0);
@@ -121,4 +134,14 @@ void hud_end(void)
     glDisableVertexAttribArray(1);
     glDisableVertexAttribArray(2);
     glDisable(GL_BLEND);
+    nv = 0;
+}
+
+void hud_end(void) { flush(hprog, htex); }
+
+void hud_image(unsigned tex, float x, float y, float w, float h)
+{
+    flush(hprog, htex);
+    quad(x, y, x + w, y + h, 0, 0, 1, 1, 0xffffffffu);
+    flush(iprog, tex);
 }

@@ -12,6 +12,8 @@ typedef struct {
     char desc[96];       /* a short line about it, or why it can't be used */
 } Probe;
 
+void stitch_quiet(void);   /* once, at the start: only real problems go in the log */
+
 /* what kind of file this is, how long, and whether it can be used */
 void stitch_probe(const char *path, int video, Probe *p);
 

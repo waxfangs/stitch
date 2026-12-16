@@ -1,7 +1,9 @@
 STITCH - put your sound under a video, on the TrimUI Brick Pro
 
 1. VIDEO page: pick a video (Raster's recordings, or any MP4/MOV on the card).
+   A still from the highlighted one shows on the right.
 2. SOUND page: pick a sound (WAV, AIFF, MP3, M4A, FLAC, OGG) from anywhere on the card.
+   Press X to hear it first; X again, or moving on, stops it.
 3. SAVE page: choose the length and the nudge, then press A.
 
 The finished video goes in Apps/STITCH/output (st_001.mp4, st_002.mp4 ...).
@@ -18,10 +20,15 @@ NUDGE
   Moves the sound later (+) or earlier (-) against the picture.
   Tap left/right for 0.01 s, hold to move faster. X puts it back to 0.
 
+LISTENING
+  It plays on the USB adapter if one is plugged in, else on the Brick itself.
+  The volume buttons work on both. On the adapter it starts at a medium level.
+
 BUTTONS
   L1 / R1     change page          A        choose / save
   up / down   move                 B        back (or stop saving)
   left/right  change / jump 10     Y        look through the card again
+  X           listen / stop (SOUND page), nudge back to 0 (SAVE page)
   START       save from any page   L2 + R2  hold to quit
 
 Settings are in controls.cfg. If something goes wrong, stitch-log.txt says why.

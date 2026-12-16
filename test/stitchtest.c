@@ -7,6 +7,7 @@
 #include "../stitch.h"
 int main(int argc, char **argv)
 {
+    stitch_quiet();
     if (argc == 4 && !strcmp(argv[1], "probe")) {
         Probe p; stitch_probe(argv[2], !strcmp(argv[3], "video"), &p);
         printf("ok=%d dur=%.2f %s\n", p.ok, p.dur, p.desc); return !p.ok;

@@ -9,6 +9,7 @@ void hud_rect(float x, float y, float w, float h, uint32_t rgba);
 void hud_frame(float x, float y, float w, float h, float t, uint32_t rgba);   /* an outline */
 float hud_text(float x, float y, float size, uint32_t rgba, const char *s);  /* returns the width */
 float hud_text_w(float size, const char *s);
+void hud_image(unsigned tex, float x, float y, float w, float h);   /* over what's drawn so far, under what comes next */
 void hud_end(void);
 
 /* colors: 0xRRGGBBAA */
