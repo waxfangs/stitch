@@ -13,6 +13,9 @@
 #include <libswresample/swresample.h>
 #include "play.h"
 #include "log.h"
+#include "level.h"
+#include "linemix.h"
+#include "volkeys.h"
 
 #define RATE 48000
 #define RING 65536                 /* frames, a power of two: 1.4 s */
@@ -23,7 +26,10 @@ static unsigned ring_w, ring_r;    /* frames so far; only the thread writes w, o
 static pthread_t th;
 static int th_on;
 static SDL_AudioDeviceID dev;
-static int on, adapter, vol = 12;
+static int on, adapter, vol = 10, chans;
+static float lift;
+static Limiter lim;
+static char full_card[32];          /* the adapter whose own volume was turned all the way up */
 static volatile int quit, src_done, src_bad, fading, gone;
 static Uint32 empty_at;
 static char path[900];
@@ -84,6 +90,8 @@ static int resample(SwrContext *swr, const AVFrame *fr)
     }
     uint8_t *out[1] = { (uint8_t *)buf };
     int n = swr_convert(swr, out, room, fr ? (const uint8_t **)fr->extended_data : NULL, fr ? fr->nb_samples : 0);
+    if (n > 0 && chans == 1) for (int i = n - 1; i >= 0; i--) buf[2 * i] = buf[2 * i + 1] = buf[i];   /* both sides, at its full level */
+    if (n > 0 && lift > 0) n = lim_run(&lim, buf, buf + 1, 2, n);
     return n > 0 ? put(buf, n) : 1;
 }
 
@@ -96,7 +104,7 @@ static void *run(void *arg)
     const AVCodec *codec = NULL;
     AVPacket *pk = av_packet_alloc();
     AVFrame *fr = av_frame_alloc();
-    AVChannelLayout two = AV_CHANNEL_LAYOUT_STEREO;
+    AVChannelLayout to;
     int bad = 1, si;
     if (!pk || !fr || avformat_open_input(&f, path, NULL, NULL) < 0 || avformat_find_stream_info(f, NULL) < 0) goto done;
     si = av_find_best_stream(f, AVMEDIA_TYPE_AUDIO, -1, -1, &codec, 0);
@@ -105,7 +113,11 @@ static void *run(void *arg)
     if (!dec || avcodec_parameters_to_context(dec, f->streams[si]->codecpar) < 0 || avcodec_open2(dec, codec, NULL) < 0) goto done;
     if (dec->ch_layout.order == AV_CHANNEL_ORDER_UNSPEC)
         av_channel_layout_default(&dec->ch_layout, dec->ch_layout.nb_channels ? dec->ch_layout.nb_channels : 2);
-    if (swr_alloc_set_opts2(&swr, &two, AV_SAMPLE_FMT_FLT, RATE, &dec->ch_layout, dec->sample_fmt, dec->sample_rate, 0, NULL) < 0 ||
+    chans = dec->ch_layout.nb_channels == 1 ? 1 : 2;
+    av_channel_layout_default(&to, chans);
+    if (lift < 0) lift = level_lift(path, .35, &quit);       /* a quick listen first */
+    if (lift > 0) lim_start(&lim, lift);
+    if (swr_alloc_set_opts2(&swr, &to, AV_SAMPLE_FMT_FLT, RATE, &dec->ch_layout, dec->sample_fmt, dec->sample_rate, 0, NULL) < 0 ||
         swr_init(swr) < 0) goto done;
     for (int end = 0; !end && !quit;) {
         if (av_read_frame(f, pk) < 0) { end = 1; avcodec_send_packet(dec, NULL); }
@@ -120,7 +132,14 @@ static void *run(void *arg)
             if (!go) break;
         }
     }
-    if (!quit && !bad) resample(swr, NULL);
+    if (!quit && !bad) {
+        resample(swr, NULL);
+        if (lift > 0) {                                      /* what the limiter still holds */
+            float z[LIM_N * 2] = { 0 };
+            int n = lim_run(&lim, z, z + 1, 2, LIM_N - 1);
+            if (n > 0) put(z, n);
+        }
+    }
 done:
     src_bad = bad && !quit;
     av_frame_free(&fr); av_packet_free(&pk);
@@ -150,7 +169,7 @@ static SDL_AudioDeviceID open_one(const char *alsa, const char *label)
 static SDL_AudioDeviceID open_best(void)
 {
     const char *drv = SDL_GetCurrentAudioDriver();
-    char dev_of[8][64];
+    char dev_of[8][64], ids[8][32];
     int usb[8], n = 0;
     FILE *f = drv && !strcmp(drv, "alsa") ? fopen("/proc/asound/cards", "r") : NULL;
     if (f) {
@@ -161,6 +180,7 @@ static SDL_AudioDeviceID open_best(void)
             if (sscanf(line, " %d [%31[^] ] %*[^:]: %31s", &num, id, kind) != 3) continue;
             snprintf(pcm, sizeof(pcm), "/proc/asound/card%d/pcm0p", num);
             if (access(pcm, F_OK) != 0) continue;     /* it can't play */
+            snprintf(ids[n], sizeof(ids[n]), "%s", id);
             usb[n] = !strncasecmp(kind, "usb", 3);
             snprintf(dev_of[n++], sizeof(dev_of[0]), "plughw:CARD=%s,DEV=0", id);
         }
@@ -172,7 +192,15 @@ static SDL_AudioDeviceID open_best(void)
             adapter = want;
             set_gain();
             SDL_AudioDeviceID id = open_one(dev_of[i], want ? "the adapter" : "the Brick");
-            if (id) return id;
+            if (id) {
+                /* as SKIFF does: the adapter's own volume goes all the way up and the buttons
+                 * turn STITCH. Only if they can be read, or nothing could turn it down. */
+                if (adapter && volkeys_found() && strcmp(full_card, ids[i])) {
+                    line_mix_full(ids[i]);
+                    snprintf(full_card, sizeof(full_card), "%s", ids[i]);
+                }
+                return id;
+            }
         }
     adapter = 0;
     set_gain();
@@ -193,7 +221,7 @@ void play_stop(void)
     th_on = on = 0;
 }
 
-int play_start(const char *p, char *err, int errn)
+int play_start(const char *p, float lift_db, char *err, int errn)
 {
     play_stop();
     if (!SDL_WasInit(SDL_INIT_AUDIO)) {
@@ -206,6 +234,7 @@ int play_start(const char *p, char *err, int errn)
     }
     snprintf(path, sizeof(path), "%s", p);
     ring_w = ring_r = 0;
+    lift = lift_db;
     quit = src_done = src_bad = fading = gone = primed = 0;
     gain = 0;
     empty_at = 0;
@@ -220,7 +249,7 @@ int play_start(const char *p, char *err, int errn)
 int play_tick(char *err, int errn)
 {
     if (!on) return 0;
-    if (gone) { play_stop(); snprintf(err, errn, "The sound output was unplugged"); return 1; }
+    if (gone) { play_stop(); full_card[0] = 0; snprintf(err, errn, "The sound output was unplugged"); return 1; }
     if (!src_done) return 0;
     if (src_bad) { play_stop(); snprintf(err, errn, "That sound seems damaged"); return 1; }
     if (__atomic_load_n(&ring_r, __ATOMIC_ACQUIRE) != ring_w) return 0;
@@ -230,6 +259,7 @@ int play_tick(char *err, int errn)
     return 0;
 }
 
+void play_end(void) { play_stop(); line_mix_restore(); full_card[0] = 0; }
 int play_on(void) { return on; }
 const char *play_path(void) { return on ? path : ""; }
 double play_pos(void) { return on ? __atomic_load_n(&ring_r, __ATOMIC_ACQUIRE) / (double)RATE : 0; }

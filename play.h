@@ -3,7 +3,8 @@
 #ifndef STITCH_PLAY_H
 #define STITCH_PLAY_H
 
-int  play_start(const char *path, char *err, int errn);  /* stops what was playing; 0 and err if it can't */
+/* lift: dB to make it louder by, or -1 if that isn't known yet */
+int  play_start(const char *path, float lift, char *err, int errn);  /* stops what was playing; 0 and err if it can't */
 void play_stop(void);                                    /* fades out quickly */
 int  play_on(void);                                      /* 1 while a sound is playing */
 const char *play_path(void);
@@ -15,6 +16,7 @@ void play_unplugged(unsigned id);                        /* SDL says an output w
 
 /* the adapter's volume, which the system's buttons can't change: 0..20 */
 int  play_on_adapter(void);
+void play_end(void);                                     /* on quitting: puts the adapter's own volume back */
 int  play_volume(int by);                                /* changes it and returns it in percent */
 
 #endif

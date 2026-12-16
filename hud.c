@@ -1,5 +1,6 @@
 /* STITCH - text and panels, batched into one draw */
 #include <string.h>
+#include <math.h>
 #include "glmini.h"
 #include "hud.h"
 #include "font.h"
@@ -21,7 +22,7 @@ static const char *IFS =
     "precision mediump float;\n"
     "uniform sampler2D u_font;\n"
     "varying vec2 v_tc; varying vec4 v_col;\n"
-    "void main(){ gl_FragColor = vec4(texture2D(u_font, v_tc).rgb, 1.0) * v_col; }\n";
+    "void main(){ gl_FragColor = vec4(pow(texture2D(u_font, v_tc).rgb, vec3(v_col.a)), 1.0); }\n";
 
 #define FONT_EM 26.f        /* text size that draws the font at its own size */
 #define MAXV 24000
@@ -77,10 +78,14 @@ int hud_init(void)
 
 void hud_begin(int w, int h) { sw = w; sh = h; nv = 0; }
 
+static float lift;
+void hud_lift(float k) { lift = k; }
+
 static void quad(float x0, float y0, float x1, float y1, float u0, float v0, float u1, float v1, uint32_t c)
 {
     if (nv + 6 > MAXV) return;
     float r = (c >> 24) / 255.f, g = ((c >> 16) & 255) / 255.f, b = ((c >> 8) & 255) / 255.f, a = (c & 255) / 255.f;
+    if (lift > 0) { float p = 1 - lift * .45f; r = powf(r, p); g = powf(g, p); b = powf(b, p); }
     V q[4] = { { x0, y0, u0, v0, r, g, b, a }, { x1, y0, u1, v0, r, g, b, a },
                { x0, y1, u0, v1, r, g, b, a }, { x1, y1, u1, v1, r, g, b, a } };
     vb[nv++] = q[0]; vb[nv++] = q[1]; vb[nv++] = q[2];
@@ -142,6 +147,6 @@ void hud_end(void) { flush(hprog, htex); }
 void hud_image(unsigned tex, float x, float y, float w, float h)
 {
     flush(hprog, htex);
-    quad(x, y, x + w, y + h, 0, 0, 1, 1, 0xffffffffu);
+    quad(x, y, x + w, y + h, 0, 0, 1, 1, 0xffffff00u | (unsigned)(255 * (1 - lift * .45f)));
     flush(iprog, tex);
 }

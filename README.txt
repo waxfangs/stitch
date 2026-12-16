@@ -20,9 +20,15 @@ NUDGE
   Moves the sound later (+) or earlier (-) against the picture.
   Tap left/right for 0.01 s, hold to move faster. X puts it back to 0.
 
+LOUDNESS
+  As it is  - the sound keeps its own level
+  Louder    - a quiet sound is lifted to a good level, without distorting it
+
 LISTENING
   It plays on the USB adapter if one is plugged in, else on the Brick itself.
   The volume buttons work on both. On the adapter it starts at a medium level.
+  Quiet sounds are played louder than they are, so you can hear them. That's only for
+  listening: LOUDNESS decides what goes in the video.
 
 BUTTONS
   L1 / R1     change page          A        choose / save
@@ -30,6 +36,7 @@ BUTTONS
   left/right  change / jump 10     Y        look through the card again
   X           listen / stop (SOUND page), nudge back to 0 (SAVE page)
   START       save from any page   L2 + R2  hold to quit
+  click the left stick: the screen normal, bright or brightest (it's remembered)
 
 Settings are in controls.cfg. If something goes wrong, stitch-log.txt says why.
 Uses FFmpeg (LGPL 2.1), see the licenses folder.

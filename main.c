@@ -11,6 +11,8 @@
 #include <dirent.h>
 #include <strings.h>
 #include <unistd.h>
+#include <fcntl.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <SDL.h>
 #include "glmini.h"
@@ -20,13 +22,15 @@
 #include "still.h"
 #include "play.h"
 #include "volkeys.h"
+#include "level.h"
+#include "linemix.h"
 
-#define VERSION "0.2.0"
+#define VERSION "0.2.1"
 
 enum { B_UP, B_DOWN, B_LEFT, B_RIGHT, B_A, B_B, B_X, B_Y,
-       B_L1, B_R1, B_L2, B_R2, B_START, B_SELECT, B_MENU, B_COUNT };
+       B_L1, B_R1, B_L2, B_R2, B_START, B_SELECT, B_MENU, B_L3, B_COUNT };
 static const char *BNAME[B_COUNT] = { "up","down","left","right","a","b","x","y",
-                                      "l1","r1","l2","r2","start","select","menu" };
+                                      "l1","r1","l2","r2","start","select","menu","l3" };
 
 static volatile int running = 1;
 static int held[B_COUNT];
@@ -61,7 +65,7 @@ static void say(const char *fmt, ...)
 
 static void load_config(void)
 {
-    int def[B_COUNT] = { -1, -1, -1, -1, 1, 0, 3, 2, 4, 5, -1, -1, 7, 6, 8 };
+    int def[B_COUNT] = { -1, -1, -1, -1, 1, 0, 3, 2, 4, 5, -1, -1, 7, 6, 8, 9 };
     memcpy(raw_btn, def, sizeof(def));
     FILE *f = fopen("controls.cfg", "r");
     if (!f) return;
@@ -102,7 +106,67 @@ static void load_pad(void)
     }
     fclose(f);
     pad_learned = n > 0;
+    if (pad_learned && pmap[B_L3].type == SRC_NONE) {       /* the usual place for a left stick click */
+        int used = 0;
+        for (int p = 0; p < B_COUNT; p++) if (pmap[p].type == SRC_BTN && pmap[p].idx == 9) used = 1;
+        if (!used) { pmap[B_L3].type = SRC_BTN; pmap[B_L3].idx = 9; }
+    }
     nlog("pad.cfg: %d controls", n);
+}
+
+/* ---------- the Brick's screen: click the left stick for brighter ---------- */
+
+#define LCD_SET 0x102                    /* Allwinner's display driver: backlight, 0..255 */
+#define LCD_GET 0x103
+static int light, lcd_was = -1;          /* 0 normal, 1 bright, 2 brightest; the Brick's own backlight */
+
+static int lcd(int cmd, int value)
+{
+    int fd = open("/dev/disp", O_RDWR | O_CLOEXEC);
+    if (fd < 0) return -1;
+    unsigned long p[4] = { 0, (unsigned long)value, 0, 0 };
+    int r = ioctl(fd, cmd, p);
+    close(fd);
+    return r;
+}
+
+static void put_number(const char *path, int n) { FILE *f = fopen(path, "w"); if (f) { fprintf(f, "%d\n", n); fclose(f); } }
+static int get_number(const char *path) { int n = -1; FILE *f = fopen(path, "r"); if (f) { if (fscanf(f, "%d", &n) != 1) n = -1; fclose(f); } return n; }
+
+static void light_apply(void)
+{
+    int known = lcd_was > 0 && lcd_was <= 255;
+    if (known) lcd(LCD_SET, light ? 255 : lcd_was);
+    /* when the backlight can't go up (or already was), the colors are lifted instead */
+    hud_lift(light == 2 ? .75f : light == 1 && (!known || lcd_was > 230) ? .35f : 0);
+}
+
+static void light_start(void)
+{
+    int left = get_number(".light-was");             /* a run that didn't finish left it bright */
+    lcd_was = left > 0 ? left : lcd(LCD_GET, 0);
+    nlog("backlight: %d of 255", lcd_was);
+    if (lcd_was > 0) put_number(".light-was", lcd_was);
+    light = get_number("light.cfg");
+    if (light < 0) light = get_number("../RASTER/light.cfg");    /* the first time: as RASTER has it */
+    if (light < 0) { say("Screen too dark? Click the left stick"); put_number("light.cfg", 0); }   /* said once */
+    if (light < 0 || light > 2) light = 0;
+    light_apply();
+}
+
+static void light_next(void)
+{
+    static const char *n[3] = { "Screen: normal", "Screen: bright", "Screen: brightest" };
+    light = (light + 1) % 3;
+    light_apply();
+    put_number("light.cfg", light);
+    say("%s", n[light]);
+}
+
+static void light_end(void)
+{
+    if (lcd_was > 0 && lcd_was <= 255) lcd(LCD_SET, lcd_was);
+    remove(".light-was");
 }
 
 /* ---------- the files on the card ---------- */
@@ -303,11 +367,68 @@ static void still_tick(double now, int wanted, float scale)
     if (!sj.busy) { free(sj.px); sj.px = NULL; }
 }
 
+/* ---------- how loud the sounds are ---------- */
+
+#define NLEVELS 64
+static struct { char path[900]; float db; } levels[NLEVELS];
+static int level_next;
+static struct { pthread_t th; int busy; volatile int done, quit; char path[900]; float db; } lj;
+
+static void *level_run(void *arg)
+{
+    (void)arg;
+    lj.db = level_lift(lj.path, 0, &lj.quit);
+    __atomic_store_n(&lj.done, 1, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+/* how many dB this sound could be lifted, -1 if that isn't known (yet) */
+static float level_of(const char *path)
+{
+    for (int i = 0; i < NLEVELS; i++) if (levels[i].path[0] && !strcmp(levels[i].path, path)) return levels[i].db;
+    return -1;
+}
+static int level_known(const char *path)
+{
+    for (int i = 0; i < NLEVELS; i++) if (levels[i].path[0] && !strcmp(levels[i].path, path)) return 1;
+    return 0;
+}
+
+static void level_collect(int give_up)
+{
+    if (!lj.busy) return;
+    if (give_up) lj.quit = 1;
+    else if (!__atomic_load_n(&lj.done, __ATOMIC_ACQUIRE)) return;
+    pthread_join(lj.th, NULL);
+    lj.busy = 0;
+    if (lj.quit) return;
+    snprintf(levels[level_next].path, sizeof(levels[0].path), "%s", lj.path);
+    levels[level_next].db = lj.db;
+    level_next = (level_next + 1) % NLEVELS;
+}
+
+/* listens through one sound in the background: the one that matters on this page */
+static void level_tick(double now, const char *p)
+{
+    static char was[900];
+    static double since;
+    if (!p) p = "";
+    if (strcmp(p, was)) { snprintf(was, sizeof(was), "%s", p); since = now; }
+    if (lj.busy && strcmp(p, lj.path)) lj.quit = 1;
+    level_collect(0);
+    if (lj.busy || !p[0] || now - since < .25 || level_known(p)) return;
+    snprintf(lj.path, sizeof(lj.path), "%s", p);
+    lj.done = lj.quit = 0;
+    lj.busy = pthread_create(&lj.th, NULL, level_run, NULL) == 0;
+}
+
 static void set_want(void);
 static void scan(void)
 {
     probe_stop();
     still_forget();
+    level_collect(1);
+    for (int i = 0; i < NLEVELS; i++) levels[i].path[0] = 0;
     play_stop();
     for (int i = 0; i < nvids; i++) { free(vids[i].path); free(vids[i].name); free(vids[i].folder); }
     for (int i = 0; i < nauds; i++) { free(auds[i].path); free(auds[i].name); free(auds[i].folder); }
@@ -336,19 +457,19 @@ static struct {
     int ok;
     double dur, t0, took;
     char err[200], out[700], name[64], video[900], audio[900];
-    int fit, offset_ms;
+    int fit, offset_ms, loud;
 } job;
 
 static void *job_run(void *arg)
 {
     (void)arg;
-    StitchJob j = { job.video, job.audio, job.out, job.fit, job.offset_ms, &job.progress, &job.cancel };
+    StitchJob j = { job.video, job.audio, job.out, job.fit, job.offset_ms, job.loud, &job.progress, &job.cancel };
     job.ok = stitch_run(&j, job.err, sizeof(job.err), &job.dur);
     job.done = 1;
     return NULL;
 }
 
-static int fit = FIT_VIDEO, offset_ms;
+static int fit = FIT_VIDEO, offset_ms, loud;
 static const char *FIT_NAME[FIT_COUNT] = { "Video length", "Sound length", "Shorter one" };
 static const char *FIT_SAYS[FIT_COUNT] = { "Sound is cut, or filled with silence, to fit the video",
                                            "Video loops (or is cut) to fit the sound",
@@ -369,10 +490,10 @@ static void start_save(void)
     }
     snprintf(job.video, sizeof(job.video), "%s", pick_v);
     snprintf(job.audio, sizeof(job.audio), "%s", pick_a);
-    job.fit = fit; job.offset_ms = offset_ms;
+    job.fit = fit; job.offset_ms = offset_ms; job.loud = loud;
     job.done = job.cancel = 0; job.progress = 0; job.ok = 0; job.err[0] = 0;
     job.t0 = clock_now();
-    nlog("saving %s: video %s, sound %s, %s, nudge %+d ms", job.name, job.video, job.audio, FIT_NAME[fit], offset_ms);
+    nlog("saving %s: video %s, sound %s, %s, nudge %+d ms%s", job.name, job.video, job.audio, FIT_NAME[fit], offset_ms, loud ? ", louder" : "");
     if (pthread_create(&job.th, NULL, job_run, NULL) != 0) { say("Couldn't start saving"); return; }
     job.busy = 1;
 }
@@ -390,7 +511,7 @@ static void job_tick(void)
 
 /* ---------- the screen state ---------- */
 
-enum { S_LENGTH, S_NUDGE, S_GO, S_COUNT };
+enum { S_LENGTH, S_NUDGE, S_LOUD, S_GO, S_COUNT };
 
 static void set_want(void)
 {
@@ -426,7 +547,7 @@ static void listen(void)
     pthread_mutex_unlock(&mu);
     if (bad) { say("Can't play that one: %s", it->p.desc); return; }
     char err[100];
-    if (!play_start(it->path, err, sizeof(err))) say("%s", err);
+    if (!play_start(it->path, level_of(it->path), err, sizeof(err))) say("%s", err);
 }
 
 /* it only plays while its file is the highlighted one */
@@ -450,6 +571,7 @@ static void press(int b, int rep)
 {
     if (b < 0) return;
     if (!rep) { held[b] = 1; held_since[b] = repeat_at[b] = clock_now(); }
+    if (b == B_L3) { if (!rep) light_next(); return; }
     if (job.busy == 1) {                              /* while saving: only B (stop) */
         if (b == B_B && !rep) { job.cancel = 1; say("Stopping..."); }
         return;
@@ -472,6 +594,7 @@ static void press(int b, int rep)
         else if (tab == TAB_SAVE && row[tab] == S_NUDGE) {
             double h = clock_now() - held_since[b];
             nudge(d * (h > 2.5 ? 100 : h > 1.2 ? 50 : 10));
+        } else if (tab == TAB_SAVE && row[tab] == S_LOUD) { if (!rep) loud = !loud;
         } else if (tab != TAB_SAVE && n && !rep) {   /* a page at a time */
             row[tab] += d * 10;
             if (row[tab] < 0) row[tab] = 0;
@@ -497,6 +620,7 @@ static void press(int b, int rep)
         } else if (tab == TAB_SAVE) {
             if (row[tab] == S_GO) start_save();
             else if (row[tab] == S_LENGTH) fit = (fit + 1) % FIT_COUNT;
+            else if (row[tab] == S_LOUD) loud = !loud;
             else row[tab] = S_GO;
         }
         break;
@@ -547,6 +671,7 @@ static int key_to_btn(SDL_Keycode k)
     case SDLK_z: return B_A; case SDLK_x: return B_B; case SDLK_a: return B_X; case SDLK_s: return B_Y;
     case SDLK_q: return B_L1; case SDLK_w: return B_R1; case SDLK_1: return B_L2; case SDLK_2: return B_R2;
     case SDLK_RETURN: return B_START; case SDLK_BACKSPACE: return B_SELECT; case SDLK_m: return B_MENU;
+    case SDLK_l: return B_L3;
     case SDLK_ESCAPE: running = 0; return -1;
     }
     return -1;
@@ -568,6 +693,7 @@ static int cbutton_to_btn(int cb)
     case SDL_CONTROLLER_BUTTON_START: return B_START;
     case SDL_CONTROLLER_BUTTON_BACK: return B_SELECT;
     case SDL_CONTROLLER_BUTTON_GUIDE: return B_MENU;
+    case SDL_CONTROLLER_BUTTON_LEFTSTICK: return B_L3;
     }
     return -1;
 }
@@ -657,7 +783,7 @@ static void draw_list(float W, int isv, Item *list, int n, int r, const char *pi
         float w = T(nx, y + 6, 22, bad ? C_DIM : s ? C_AMBER : C_TEXT, b);
         snprintf(b, sizeof(b), "%s", list[i].folder);
         fit_text(b, 15, room - w - 14);
-        if (room - w - 14 > 40) T(nx + w + 14, y + 11, 15, 0x5c5b57ff, b);
+        if (room - w - 14 > 40) T(nx + w + 14, y + 11, 15, 0x8e8c85ff, b);
     }
     if (n > vis) { R(lx + lw + 12, 74, 4, vis * rh, 0x26262aff); R(lx + lw + 12, 74 + (float)top / n * vis * rh, 4, (float)vis / n * vis * rh, C_DIM); }
     /* about the highlighted one */
@@ -694,6 +820,11 @@ static void draw_list(float W, int isv, Item *list, int n, int r, const char *pi
     else snprintf(sh, sizeof(sh), "%s", shown);
     T(sx, y, 17, C_TEXT, sh);
     if (!isv) {
+        float db = level_of(it->path);
+        if (db >= 4) {
+            T(sx, 272, 17, C_AMBER, "A quiet one");
+            T(sx, 296, 15, C_DIM, "X plays it louder than it is");
+        }
         int me = play_on() && !strcmp(play_path(), it->path);
         y = 336;
         if (me) {
@@ -730,7 +861,7 @@ static void draw_save(float W)
     R(lx - 16, y - 16, W - 2 * lx + 32, 1, C_LINE);
 
     /* the choices */
-    const char *labels[S_COUNT] = { "LENGTH", "NUDGE", "" };
+    const char *labels[S_COUNT] = { "LENGTH", "NUDGE", "LOUDNESS", "" };
     for (int i = 0; i < S_COUNT; i++) {
         float ry = y + i * 92;
         int s = i == r;
@@ -749,6 +880,17 @@ static void draw_save(float W)
             snprintf(b, sizeof(b), "<  %s  >", FIT_NAME[fit]);
             T(vx, ry + 6, 26, s ? C_WHITE : C_TEXT, b);
             T(vx, ry + 44, 17, C_DIM, FIT_SAYS[fit]);
+        } else if (i == S_LOUD) {
+            int known = pick_a[0] && level_known(pick_a);
+            float db = known ? level_of(pick_a) : 0;
+            T(vx, ry + 6, 26, s ? C_WHITE : C_TEXT, loud ? "<  Louder  >" : "<  As it is  >");
+            if (!pick_a[0]) snprintf(b, sizeof(b), "%s", loud ? "Lifts a quiet sound to a good level" : "The sound keeps its own level");
+            else if (!known) snprintf(b, sizeof(b), "Listening to how loud it is...");
+            else if (db < 1) snprintf(b, sizeof(b), "This sound is loud enough already%s", loud ? ": nothing changes" : "");
+            else if (loud) snprintf(b, sizeof(b), "Lifted by %.0f dB. Your own file isn't changed", db);
+            else if (db >= 4) snprintf(b, sizeof(b), "This one is quiet: Louder would lift it by %.0f dB", db);
+            else snprintf(b, sizeof(b), "The sound keeps its own level");
+            T(vx, ry + 44, 17, !loud && db >= 4 ? C_AMBER : C_DIM, b);
         } else {
             snprintf(b, sizeof(b), "<  %+.2f s  >", offset_ms / 1000.0);
             T(vx, ry + 6, 26, s ? C_WHITE : C_TEXT, b);
@@ -763,7 +905,7 @@ static void draw_save(float W)
         double d = fit == FIT_VIDEO ? v : fit == FIT_AUDIO ? a : (a < v ? a : v);
         mmss(c, sizeof(c), d);
         snprintf(b, sizeof(b), "The new video will be about %s long", c);
-        T(W / 2 - TW(18, b) / 2, y + 3 * 92 - 10, 18, C_DIM, b);
+        T(W / 2 - TW(18, b) / 2, y + S_GO * 92 + 84, 18, C_DIM, b);
     }
 }
 
@@ -814,7 +956,8 @@ static void draw(int sw, int sh, double now)
     glClear(GL_COLOR_BUFFER_BIT);
     hud_begin(sw, sh);
     R(0, 0, W, 58, C_PANEL); R(0, 58, W, 1, C_LINE);
-    float x = T(24, 13, 30, C_AMBER, "STITCH") + 24 + 40;
+    float x = T(24, 13, 30, C_AMBER, "STITCH") + 24;
+    x += T(x + 10, 27, 14, C_DIM, VERSION) + 34;
     for (int t = 0; t < TAB_COUNT; t++) {
         int on = t == tab;
         float w = TW(20, TAB_NAME[t]) + 32;
@@ -886,9 +1029,9 @@ static void test_tick(int fr, int sw, int sh)
     case 150: test_shot(sw, sh, "2-sound"); tap(B_X); break;
     case 160: tap(B_A); break;
     case 170: tap(B_DOWN); for (int i = 0; i < 25; i++) tap(B_RIGHT); break;
-    case 180: test_shot(sw, sh, "3-save"); tap(B_UP); tap(B_RIGHT); tap(B_DOWN); tap(B_DOWN); break;
-    case 190: test_shot(sw, sh, "4-save-loop"); tap(B_A); break;
-    case 191: test_shot(sw, sh, "5-saving"); wait_result = 1; break;
+    case 240: test_shot(sw, sh, "3-save"); tap(B_UP); tap(B_RIGHT); tap(B_DOWN); tap(B_DOWN); tap(B_A); tap(B_DOWN); tap(B_L3); tap(B_L3); break;
+    case 250: test_shot(sw, sh, "4-save-loop"); tap(B_A); break;
+    case 251: test_shot(sw, sh, "5-saving"); wait_result = 1; break;
     }
     if (wait_result && job.busy == 2) { test_shot(sw, sh, "6-saved"); wait_result = 0; running = 0; }
     if (fr > 3000) running = 0;
@@ -951,8 +1094,11 @@ int main(int argc, char **argv)
         }
     }
     volkeys_open();
+    line_mix_restore();      /* a run that didn't finish left the adapter turned up */
+    light_start();
     scan();
     set_want();
+    toast_until = clock_now() + 5;      /* looking through the card took a while: the tip starts now */
 
     while (running) {
         SDL_Event e;
@@ -1004,6 +1150,7 @@ int main(int argc, char **argv)
         job_tick();
         picks_tick();
         listen_tick(now);
+        level_tick(now, job.busy ? NULL : tab == TAB_SOUND && nauds ? auds[row[TAB_SOUND]].path : pick_a);
         still_tick(now, tab == TAB_VIDEO && !job.busy, sh / 768.f);
         draw(sw, sh, now);
 #ifdef STITCH_TEST
@@ -1016,8 +1163,10 @@ int main(int argc, char **argv)
 
     if (job.busy == 1) { job.cancel = 1; pthread_join(job.th, NULL); }
     probe_stop();
-    play_stop();
+    play_end();
     still_collect(1);
+    level_collect(1);
+    light_end();
     volkeys_close();
     if (pad) SDL_GameControllerClose(pad);
     if (joy) SDL_JoystickClose(joy);

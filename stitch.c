@@ -13,6 +13,7 @@
 #include <libswresample/swresample.h>
 #include "stitch.h"
 #include "still.h"
+#include "level.h"
 
 #define FAIL(...) do { snprintf(err, errn, __VA_ARGS__); goto done; } while (0)
 
@@ -162,6 +163,8 @@ typedef struct {
     int64_t real;        /* samples that came from the file */
     int64_t enc_pts;
     int src_done, flushed, have, done;
+    int loud;
+    Limiter lim;
 } Aud;
 
 static int push(Aud *a, uint8_t **data, int n)
@@ -211,6 +214,7 @@ static int convert(Aud *a, const AVFrame *fr)
     av_channel_layout_copy(&a->out->ch_layout, &a->enc->ch_layout);
     if (av_frame_get_buffer(a->out, 0) < 0) return -1;
     int n = swr_convert(a->swr, a->out->data, room, fr ? (const uint8_t **)fr->extended_data : NULL, fr ? fr->nb_samples : 0);
+    if (n > 0 && a->loud) n = lim_run(&a->lim, (float *)a->out->data[0], a->ch > 1 ? (float *)a->out->data[1] : NULL, 1, n);
     int r = n > 0 ? place(a, a->out->data, n) : 0;
     av_frame_unref(a->out);
     return n < 0 ? -1 : r;
@@ -224,6 +228,12 @@ static int feed(Aud *a)
     if (r == 0) { r = convert(a, a->in); av_frame_unref(a->in); return r; }
     if (r == AVERROR_EOF) {
         convert(a, NULL);                    /* what the resampler still holds */
+        if (a->loud) {                       /* and the limiter */
+            float z[2][LIM_N] = { { 0 } };
+            uint8_t *d[8] = { (uint8_t *)z[0], (uint8_t *)z[1] };
+            int n = lim_run(&a->lim, z[0], a->ch > 1 ? z[1] : NULL, 1, LIM_N - 1);
+            if (n > 0) place(a, d, n);
+        }
         a->src_done = 1;
         if (a->lead > 0) { push_silence(a, a->lead); a->lead = 0; }
         if (a->pad >= 0 && a->pushed < a->pad) push_silence(a, a->pad - a->pushed);
@@ -345,6 +355,10 @@ int stitch_run(const StitchJob *j, char *err, int errn, double *dur)
     double vlen = v.len * av_q2d(vtb);
 
     if (!aud_open(&a, j->audio, err, errn)) goto done;
+    if (j->loud) {
+        float db = level_lift(j->audio, 0, j->cancel);
+        if (db > 0) { a.loud = 1; lim_start(&a.lim, db); }
+    }
     int64_t off = (int64_t)j->offset_ms * a.rate / 1000;
     if (off > 0) a.lead = off; else a.skip = -off;
     int64_t vsamp = (int64_t)llround(vlen * a.rate);

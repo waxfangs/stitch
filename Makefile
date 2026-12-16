@@ -6,7 +6,7 @@ ifeq ($(shell uname -m),aarch64)
 CFLAGS += -mcpu=cortex-a53
 endif
 FF  ?= third/ffmpeg-arm64
-SRC  = main.c stitch.c still.c play.c volkeys.c hud.c gl.c log.c
+SRC  = main.c stitch.c still.c play.c level.c volkeys.c linemix.c hud.c gl.c log.c
 FFLIBS = $(FF)/lib/libavformat.a $(FF)/lib/libavcodec.a $(FF)/lib/libswresample.a $(FF)/lib/libswscale.a $(FF)/lib/libavutil.a
 
 stitch: $(SRC) $(wildcard *.h)
@@ -20,8 +20,8 @@ trimui: stitch
 > chmod +x dist/Apps/STITCH/stitch dist/Apps/STITCH/launch.sh
 
 # the joining on its own, from the command line (for the tests)
-stitchtest: test/stitchtest.c stitch.c stitch.h
-> $(CC) $(CFLAGS) -I$(FF)/include -o $@ test/stitchtest.c stitch.c $(FFLIBS) -lpthread -lm
+stitchtest: test/stitchtest.c stitch.c level.c stitch.h level.h
+> $(CC) $(CFLAGS) -I$(FF)/include -o $@ test/stitchtest.c stitch.c level.c $(FFLIBS) -lpthread -lm
 
 clean:
 > rm -rf stitch dist stitchtest

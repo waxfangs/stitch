@@ -21,6 +21,7 @@ typedef struct {
     const char *video, *audio, *out;   /* out: the finished file's path */
     int fit;                           /* FIT_* */
     int offset_ms;                     /* > 0: the sound starts later; < 0: earlier (its start is cut) */
+    int loud;                          /* 1: lift a quiet sound to a good level */
     volatile float *progress;          /* 0..1 while it works (may be NULL) */
     volatile int *cancel;              /* set to 1 to stop (may be NULL) */
 } StitchJob;
