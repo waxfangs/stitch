@@ -1,0 +1,6 @@
+{
+    "label": "Stitch",
+    "icon": "icon.png",
+    "launch": "launch.sh",
+    "description": "Put your sound under a video: one MP4, nothing lost"
+}

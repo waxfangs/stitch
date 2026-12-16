@@ -1,0 +1,3 @@
+Stitch saves your finished videos here: st_001.mp4, st_002.mp4 ...
+Each one is your video with your sound underneath. Copy them off the SD card
+to your iPad or computer. Stitch never changes your original files.

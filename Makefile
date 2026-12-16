@@ -1,0 +1,29 @@
+.RECIPEPREFIX = >
+CC     ?= gcc
+CFLAGS ?= -O2
+CFLAGS += -Wall -Wextra -std=gnu99
+ifeq ($(shell uname -m),aarch64)
+CFLAGS += -mcpu=cortex-a53
+endif
+FF  ?= third/ffmpeg-arm64
+SRC  = main.c stitch.c hud.c gl.c log.c
+FFLIBS = $(FF)/lib/libavformat.a $(FF)/lib/libavcodec.a $(FF)/lib/libswresample.a $(FF)/lib/libavutil.a
+
+stitch: $(SRC) $(wildcard *.h)
+> $(CC) $(CFLAGS) $(shell sdl2-config --cflags) -I$(FF)/include -o $@ $(SRC) $(FFLIBS) $(shell sdl2-config --libs) -ldl -lpthread -lm
+
+# the Brick Pro's own system: copy the Apps folder onto the SD card
+trimui: stitch
+> rm -rf dist && mkdir -p dist/Apps/STITCH/output
+> cp -r stitch README.txt licenses trimui/launch.sh trimui/config.json trimui/icon.png trimui/controls.cfg dist/Apps/STITCH/
+> cp trimui/output-readme.txt dist/Apps/STITCH/output/README.txt
+> chmod +x dist/Apps/STITCH/stitch dist/Apps/STITCH/launch.sh
+
+# the joining on its own, from the command line (for the tests)
+stitchtest: test/stitchtest.c stitch.c stitch.h
+> $(CC) $(CFLAGS) -I$(FF)/include -o $@ test/stitchtest.c stitch.c $(FFLIBS) -lpthread -lm
+
+clean:
+> rm -rf stitch dist stitchtest
+
+.PHONY: trimui clean

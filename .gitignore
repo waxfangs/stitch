@@ -1,0 +1,7 @@
+stitch
+stitchtest
+dist/
+shots/
+third/ffmpeg-arm64/
+third/ffmpeg-test/
+*.ppm

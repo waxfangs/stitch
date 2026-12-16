@@ -1,0 +1,866 @@
+/* STITCH - puts your sound under a video on the TrimUI Brick Pro.
+ * Pick a video, pick a sound, save: one MP4 in Apps/STITCH/output.
+ * The picture is copied as it is, so nothing is lost and it's quick. */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdarg.h>
+#include <math.h>
+#include <signal.h>
+#include <pthread.h>
+#include <dirent.h>
+#include <strings.h>
+#include <unistd.h>
+#include <sys/stat.h>
+#include <SDL.h>
+#include "glmini.h"
+#include "hud.h"
+#include "log.h"
+#include "stitch.h"
+
+#define VERSION "0.1.0"
+
+enum { B_UP, B_DOWN, B_LEFT, B_RIGHT, B_A, B_B, B_X, B_Y,
+       B_L1, B_R1, B_L2, B_R2, B_START, B_SELECT, B_MENU, B_COUNT };
+static const char *BNAME[B_COUNT] = { "up","down","left","right","a","b","x","y",
+                                      "l1","r1","l2","r2","start","select","menu" };
+
+static volatile int running = 1;
+static int held[B_COUNT];
+static double held_since[B_COUNT], repeat_at[B_COUNT];
+static int nintendo_labels = 1;
+static int raw_btn[B_COUNT];
+static int raw_l2_axis = 2, raw_r2_axis = 5;
+static char search_dir[256] = "", out_dir[256] = "output";
+static int max_depth = 5;
+
+/* a pad SDL doesn't know: the setup SKIFF, GRAFT and RASTER already made (pad.cfg) */
+enum { SRC_NONE, SRC_BTN, SRC_HAT, SRC_AXIS };
+typedef struct { int type, idx, val, base; } Src;
+static Src pmap[B_COUNT];
+static int pad_learned;
+
+static Uint64 perf0;
+static double clock_now(void) { return (double)(SDL_GetPerformanceCounter() - perf0) / (double)SDL_GetPerformanceFrequency(); }
+static void on_signal(int s) { (void)s; running = 0; }
+
+static char toast[160];
+static double toast_until;
+static void say(const char *fmt, ...)
+{
+    va_list ap; va_start(ap, fmt);
+    vsnprintf(toast, sizeof(toast), fmt, ap);
+    va_end(ap);
+    toast_until = clock_now() + 3;
+}
+
+/* ---------- settings ---------- */
+
+static void load_config(void)
+{
+    int def[B_COUNT] = { -1, -1, -1, -1, 1, 0, 3, 2, 4, 5, -1, -1, 7, 6, 8 };
+    memcpy(raw_btn, def, sizeof(def));
+    FILE *f = fopen("controls.cfg", "r");
+    if (!f) return;
+    char line[300];
+    while (fgets(line, sizeof(line), f)) {
+        char k[32], v[256];
+        if (line[0] == '#' || sscanf(line, " %31[^= ] = %255[^\n]", k, v) != 2) continue;
+        char *e = v + strlen(v);
+        while (e > v && (e[-1] == ' ' || e[-1] == '\r')) *--e = 0;
+        if (!strcmp(k, "labels")) nintendo_labels = !strncmp(v, "nintendo", 8);
+        else if (!strcmp(k, "search_folder")) snprintf(search_dir, sizeof(search_dir), "%s", v);
+        else if (!strcmp(k, "output_folder")) snprintf(out_dir, sizeof(out_dir), "%s", v);
+        else if (!strcmp(k, "search_depth")) max_depth = atoi(v);
+        else if (!strcmp(k, "raw_l2_axis")) raw_l2_axis = atoi(v);
+        else if (!strcmp(k, "raw_r2_axis")) raw_r2_axis = atoi(v);
+        else if (!strncmp(k, "raw_", 4))
+            for (int i = 0; i < B_COUNT; i++) if (!strcmp(k + 4, BNAME[i])) raw_btn[i] = atoi(v);
+    }
+    fclose(f);
+}
+
+static void load_pad(void)
+{
+    FILE *f = fopen("pad.cfg", "r");
+    if (!f) return;
+    char line[128];
+    int n = 0;
+    while (fgets(line, sizeof(line), f)) {
+        char name[16], type[8];
+        int idx, val, base = 0;
+        if (line[0] == '#' || sscanf(line, "%15s %7s %d %d %d", name, type, &idx, &val, &base) < 4) continue;
+        for (int p = 0; p < B_COUNT; p++) {
+            if (strcmp(name, BNAME[p])) continue;
+            pmap[p].type = !strcmp(type, "btn") ? SRC_BTN : !strcmp(type, "hat") ? SRC_HAT : !strcmp(type, "axis") ? SRC_AXIS : SRC_NONE;
+            pmap[p].idx = idx; pmap[p].val = val; pmap[p].base = base;
+            n++;
+        }
+    }
+    fclose(f);
+    pad_learned = n > 0;
+    nlog("pad.cfg: %d controls", n);
+}
+
+/* ---------- the files on the card ---------- */
+
+typedef struct { char *path, *name, *folder; time_t when; int probed; Probe p; } Item;
+#define MAX_ITEMS 600
+static Item vids[MAX_ITEMS], auds[MAX_ITEMS];
+static int nvids, nauds;
+static char out_real[4096];
+
+static int ext_in(const char *n, const char **list)
+{
+    const char *e = strrchr(n, '.');
+    if (!e || n[0] == '.') return 0;
+    for (int i = 0; list[i]; i++) if (!strcasecmp(e, list[i])) return 1;
+    return 0;
+}
+static const char *VEXT[] = { ".mp4", ".mov", ".m4v", ".mkv", ".avi", ".ts", ".3gp", NULL };
+static const char *AEXT[] = { ".wav", ".aif", ".aiff", ".mp3", ".m4a", ".aac", ".flac", ".ogg", ".opus", ".caf", NULL };
+
+/* folders full of things that are never your videos or sounds */
+static int skip_dir(const char *n)
+{
+    static const char *no[] = { "roms", "imgs", "emus", "retroarch", "bios", "system", "trimui", "themes", "saves",
+                                "cheats", "overlays", "shaders", "thumbnails", "lib", "lost+found", "cores", "playlists", NULL };
+    if (n[0] == '.') return 1;
+    for (int i = 0; no[i]; i++) if (!strcasecmp(n, no[i])) return 1;
+    return 0;
+}
+
+static void add(Item *list, int *n, const char *path, const char *name, const char *folder, time_t when)
+{
+    if (*n >= MAX_ITEMS) return;
+    Item *it = &list[(*n)++];
+    memset(it, 0, sizeof(*it));
+    it->path = strdup(path); it->name = strdup(name); it->folder = strdup(folder); it->when = when;
+}
+
+static void walk(const char *dir, int depth)
+{
+    char real[4096];
+    if (realpath(dir, real) && !strcmp(real, out_real)) return;    /* not the finished ones */
+    DIR *d = opendir(dir);
+    if (!d) return;
+    const char *folder = strrchr(dir, '/') ? strrchr(dir, '/') + 1 : dir;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        char p[900];
+        snprintf(p, sizeof(p), "%s/%s", dir, e->d_name);
+        struct stat st;
+        if (stat(p, &st) != 0) continue;
+        if (S_ISDIR(st.st_mode)) { if (depth < max_depth && !skip_dir(e->d_name)) walk(p, depth + 1); continue; }
+        if (!S_ISREG(st.st_mode) || st.st_size < 1000) continue;
+        if (ext_in(e->d_name, VEXT)) add(vids, &nvids, p, e->d_name, folder, st.st_mtime);
+        else if (ext_in(e->d_name, AEXT)) add(auds, &nauds, p, e->d_name, folder, st.st_mtime);
+    }
+    closedir(d);
+}
+
+static int newest_first(const void *a, const void *b)
+{
+    const Item *x = a, *y = b;
+    if (x->when != y->when) return x->when < y->when ? 1 : -1;
+    return strcasecmp(x->name, y->name);
+}
+
+/* how long each file is, found out one by one in the background */
+static pthread_t prober;
+static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+static volatile int probe_quit, probe_running;
+static volatile int want_v = -1, want_a = -1;    /* the highlighted ones go first */
+
+static int next_unprobed(int *isv)
+{
+    int w;
+    if ((w = want_v) >= 0 && w < nvids && !vids[w].probed) { *isv = 1; return w; }
+    if ((w = want_a) >= 0 && w < nauds && !auds[w].probed) { *isv = 0; return w; }
+    for (int i = 0; i < nvids; i++) if (!vids[i].probed) { *isv = 1; return i; }
+    for (int i = 0; i < nauds; i++) if (!auds[i].probed) { *isv = 0; return i; }
+    return -1;
+}
+
+static void *probe_run(void *arg)
+{
+    (void)arg;
+    while (!probe_quit) {
+        int isv, i;
+        pthread_mutex_lock(&mu);
+        i = next_unprobed(&isv);
+        char path[900] = "";
+        if (i >= 0) snprintf(path, sizeof(path), "%s", (isv ? vids : auds)[i].path);
+        pthread_mutex_unlock(&mu);
+        if (i < 0) break;
+        Probe p;
+        stitch_probe(path, isv, &p);
+        pthread_mutex_lock(&mu);
+        Item *it = &(isv ? vids : auds)[i];
+        it->p = p; it->probed = 1;
+        pthread_mutex_unlock(&mu);
+    }
+    probe_running = 0;
+    return NULL;
+}
+
+static void probe_stop(void)
+{
+    if (!probe_running && !prober) return;
+    probe_quit = 1;
+    if (prober) pthread_join(prober, NULL);
+    prober = 0;
+    probe_quit = 0;
+}
+
+/* chosen files, kept by path so a fresh look at the card doesn't lose them */
+static char pick_v[900], pick_a[900];
+static Probe pick_vp, pick_ap;
+
+static void scan(void)
+{
+    probe_stop();
+    for (int i = 0; i < nvids; i++) { free(vids[i].path); free(vids[i].name); free(vids[i].folder); }
+    for (int i = 0; i < nauds; i++) { free(auds[i].path); free(auds[i].name); free(auds[i].folder); }
+    nvids = nauds = 0;
+    mkdir(out_dir, 0755);
+    if (!realpath(out_dir, out_real)) snprintf(out_real, sizeof(out_real), "%s", out_dir);
+    double t0 = clock_now();
+    walk(search_dir, 0);
+    qsort(vids, nvids, sizeof(Item), newest_first);
+    qsort(auds, nauds, sizeof(Item), newest_first);
+    nlog("looked through %s: %d videos, %d sounds (%.1f s)", search_dir, nvids, nauds, clock_now() - t0);
+    probe_running = 1;
+    if (pthread_create(&prober, NULL, probe_run, NULL) != 0) { probe_running = 0; prober = 0; }
+}
+
+/* ---------- the saving ---------- */
+
+static struct {
+    pthread_t th;
+    int busy;                 /* 1 working, 2 finished (look at ok) */
+    volatile int done, cancel;
+    volatile float progress;
+    int ok;
+    double dur, t0, took;
+    char err[200], out[700], name[64], video[900], audio[900];
+    int fit, offset_ms;
+} job;
+
+static void *job_run(void *arg)
+{
+    (void)arg;
+    StitchJob j = { job.video, job.audio, job.out, job.fit, job.offset_ms, &job.progress, &job.cancel };
+    job.ok = stitch_run(&j, job.err, sizeof(job.err), &job.dur);
+    job.done = 1;
+    return NULL;
+}
+
+static int fit = FIT_VIDEO, offset_ms;
+static const char *FIT_NAME[FIT_COUNT] = { "Video length", "Sound length", "Shorter one" };
+static const char *FIT_SAYS[FIT_COUNT] = { "Sound is cut, or filled with silence, to fit the video",
+                                           "Video loops (or is cut) to fit the sound",
+                                           "Ends when the shorter one ends" };
+
+static void start_save(void)
+{
+    if (job.busy == 1) return;
+    if (!pick_v[0]) { say("Pick a video first"); return; }
+    if (!pick_a[0]) { say("Pick a sound first"); return; }
+    mkdir(out_dir, 0755);
+    int n;
+    for (n = 1; n < 10000; n++) {
+        snprintf(job.name, sizeof(job.name), "st_%03d.mp4", n);
+        snprintf(job.out, sizeof(job.out), "%s/%s", out_dir, job.name);
+        if (access(job.out, F_OK) != 0) break;
+    }
+    snprintf(job.video, sizeof(job.video), "%s", pick_v);
+    snprintf(job.audio, sizeof(job.audio), "%s", pick_a);
+    job.fit = fit; job.offset_ms = offset_ms;
+    job.done = job.cancel = 0; job.progress = 0; job.ok = 0; job.err[0] = 0;
+    job.t0 = clock_now();
+    nlog("saving %s: video %s, sound %s, %s, nudge %+d ms", job.name, job.video, job.audio, FIT_NAME[fit], offset_ms);
+    if (pthread_create(&job.th, NULL, job_run, NULL) != 0) { say("Couldn't start saving"); return; }
+    job.busy = 1;
+}
+
+static void job_tick(void)
+{
+    if (job.busy != 1 || !job.done) return;
+    pthread_join(job.th, NULL);
+    job.busy = 2;
+    job.took = clock_now() - job.t0;
+    if (job.ok) nlog("saved %s: %.1f s long, took %.1f s", job.out, job.dur, job.took);
+    else nlog("not saved: %s", job.err);
+    sync();
+}
+
+/* ---------- the screen state ---------- */
+
+enum { TAB_VIDEO, TAB_SOUND, TAB_SAVE, TAB_COUNT };
+static const char *TAB_NAME[TAB_COUNT] = { "VIDEO", "SOUND", "SAVE" };
+static int tab, row[TAB_COUNT];
+enum { S_LENGTH, S_NUDGE, S_GO, S_COUNT };
+
+static void set_want(void)
+{
+    want_v = row[TAB_VIDEO];
+    want_a = row[TAB_SOUND];
+}
+
+static void choose(Item *it, int isv)
+{
+    pthread_mutex_lock(&mu);
+    if (isv) { snprintf(pick_v, sizeof(pick_v), "%s", it->path); pick_vp = it->p; if (!it->probed) pick_vp.ok = -1; }
+    else { snprintf(pick_a, sizeof(pick_a), "%s", it->path); pick_ap = it->p; if (!it->probed) pick_ap.ok = -1; }
+    pthread_mutex_unlock(&mu);
+}
+
+/* refresh what's known about the chosen files (their length may arrive later) */
+static void picks_tick(void)
+{
+    pthread_mutex_lock(&mu);
+    for (int i = 0; i < nvids; i++) if (vids[i].probed && !strcmp(vids[i].path, pick_v)) pick_vp = vids[i].p;
+    for (int i = 0; i < nauds; i++) if (auds[i].probed && !strcmp(auds[i].path, pick_a)) pick_ap = auds[i].p;
+    pthread_mutex_unlock(&mu);
+}
+
+static void nudge(int by)
+{
+    offset_ms += by;
+    if (offset_ms > 60000) offset_ms = 60000;
+    if (offset_ms < -60000) offset_ms = -60000;
+}
+
+static void press(int b, int rep)
+{
+    if (b < 0) return;
+    if (!rep) { held[b] = 1; held_since[b] = repeat_at[b] = clock_now(); }
+    if (job.busy == 1) {                              /* while saving: only B (stop) */
+        if (b == B_B && !rep) { job.cancel = 1; say("Stopping..."); }
+        return;
+    }
+    if (job.busy == 2) {                              /* the result: any button closes it */
+        if (!rep && (b == B_A || b == B_B || b == B_START)) {
+            if (job.ok) scan();                       /* (the card changed) */
+            job.busy = 0;
+        }
+        return;
+    }
+    int n = tab == TAB_VIDEO ? nvids : tab == TAB_SOUND ? nauds : S_COUNT;
+    switch (b) {
+    case B_L1: if (!rep) tab = (tab + TAB_COUNT - 1) % TAB_COUNT; break;
+    case B_R1: if (!rep) tab = (tab + 1) % TAB_COUNT; break;
+    case B_UP: if (n) row[tab] = (row[tab] + n - 1) % n; break;
+    case B_DOWN: if (n) row[tab] = (row[tab] + 1) % n; break;
+    case B_LEFT: case B_RIGHT: {
+        int d = b == B_RIGHT ? 1 : -1;
+        if (tab == TAB_SAVE && row[tab] == S_LENGTH && !rep) fit = (fit + FIT_COUNT + d) % FIT_COUNT;
+        else if (tab == TAB_SAVE && row[tab] == S_NUDGE) {
+            double h = clock_now() - held_since[b];
+            nudge(d * (h > 2.5 ? 100 : h > 1.2 ? 50 : 10));
+        } else if (tab != TAB_SAVE && n && !rep) {   /* a page at a time */
+            row[tab] += d * 10;
+            if (row[tab] < 0) row[tab] = 0;
+            if (row[tab] >= n) row[tab] = n - 1;
+        }
+        break;
+    }
+    case B_A:
+        if (rep) break;
+        if (tab != TAB_SAVE && (tab == TAB_VIDEO ? nvids : nauds)) {
+            Item *it = &(tab == TAB_VIDEO ? vids : auds)[row[tab]];
+            if (it->probed && !it->p.ok) { say("Can't use that one: %s", it->p.desc); break; }
+        }
+        if (tab == TAB_VIDEO && nvids) {
+            choose(&vids[row[tab]], 1);
+            say("Video: %s", vids[row[tab]].name);
+            tab = pick_a[0] ? TAB_SAVE : TAB_SOUND;
+        } else if (tab == TAB_SOUND && nauds) {
+            choose(&auds[row[tab]], 0);
+            say("Sound: %s", auds[row[tab]].name);
+            tab = TAB_SAVE;
+            if (!pick_v[0]) tab = TAB_VIDEO;
+        } else if (tab == TAB_SAVE) {
+            if (row[tab] == S_GO) start_save();
+            else if (row[tab] == S_LENGTH) fit = (fit + 1) % FIT_COUNT;
+            else row[tab] = S_GO;
+        }
+        break;
+    case B_B: if (!rep && tab > 0) tab--; break;
+    case B_X: if (!rep && tab == TAB_SAVE) { offset_ms = 0; say("Nudge back to 0"); } break;
+    case B_Y: if (!rep && tab != TAB_SAVE) { scan(); say("Looked through the card again: %d videos, %d sounds", nvids, nauds); } break;
+    case B_START: if (!rep) start_save(); break;
+    }
+    set_want();
+}
+
+static void release(int b) { if (b >= 0) held[b] = 0; }
+
+/* holding a direction repeats it */
+static void repeats(double now)
+{
+    static const int rb[] = { B_UP, B_DOWN, B_LEFT, B_RIGHT };
+    for (int i = 0; i < 4; i++) {
+        int b = rb[i];
+        if (!held[b] || now - held_since[b] < .35) continue;
+        double gap = (b == B_LEFT || b == B_RIGHT) && tab == TAB_SAVE ? .05 : .07;
+        if (now - repeat_at[b] >= gap) { repeat_at[b] = now; press(b, 1); }
+    }
+    if (held[B_L2] && held[B_R2] && now - (held_since[B_L2] > held_since[B_R2] ? held_since[B_L2] : held_since[B_R2]) > .8) {
+        if (job.busy == 1) job.cancel = 1;
+        running = 0;
+    }
+}
+
+/* ---------- input ---------- */
+
+static int swap_label(int b)
+{
+    if (!nintendo_labels) return b;
+    switch (b) { case B_A: return B_B; case B_B: return B_A; case B_X: return B_Y; case B_Y: return B_X; }
+    return b;
+}
+
+static int key_to_btn(SDL_Keycode k)
+{
+    switch (k) {
+    case SDLK_UP: return B_UP;   case SDLK_DOWN: return B_DOWN;
+    case SDLK_LEFT: return B_LEFT; case SDLK_RIGHT: return B_RIGHT;
+    case SDLK_z: return B_A; case SDLK_x: return B_B; case SDLK_a: return B_X; case SDLK_s: return B_Y;
+    case SDLK_q: return B_L1; case SDLK_w: return B_R1; case SDLK_1: return B_L2; case SDLK_2: return B_R2;
+    case SDLK_RETURN: return B_START; case SDLK_BACKSPACE: return B_SELECT; case SDLK_m: return B_MENU;
+    case SDLK_ESCAPE: running = 0; return -1;
+    }
+    return -1;
+}
+
+static int cbutton_to_btn(int cb)
+{
+    switch (cb) {
+    case SDL_CONTROLLER_BUTTON_DPAD_UP: return B_UP;
+    case SDL_CONTROLLER_BUTTON_DPAD_DOWN: return B_DOWN;
+    case SDL_CONTROLLER_BUTTON_DPAD_LEFT: return B_LEFT;
+    case SDL_CONTROLLER_BUTTON_DPAD_RIGHT: return B_RIGHT;
+    case SDL_CONTROLLER_BUTTON_A: return swap_label(B_A);
+    case SDL_CONTROLLER_BUTTON_B: return swap_label(B_B);
+    case SDL_CONTROLLER_BUTTON_X: return swap_label(B_X);
+    case SDL_CONTROLLER_BUTTON_Y: return swap_label(B_Y);
+    case SDL_CONTROLLER_BUTTON_LEFTSHOULDER: return B_L1;
+    case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER: return B_R1;
+    case SDL_CONTROLLER_BUTTON_START: return B_START;
+    case SDL_CONTROLLER_BUTTON_BACK: return B_SELECT;
+    case SDL_CONTROLLER_BUTTON_GUIDE: return B_MENU;
+    }
+    return -1;
+}
+
+static void trigger(int b, int value)
+{
+    if (value > 16000 && !held[b]) press(b, 0);
+    else if (value < 8000 && held[b]) release(b);
+}
+
+static void pad_raw_event(const SDL_Event *e)
+{
+    for (int p = 0; p < B_COUNT; p++) {
+        const Src *m = &pmap[p];
+        if (e->type == SDL_JOYBUTTONDOWN || e->type == SDL_JOYBUTTONUP) {
+            if (m->type != SRC_BTN || m->idx != e->jbutton.button) continue;
+            if (e->type == SDL_JOYBUTTONDOWN) press(p, 0); else release(p);
+        } else if (e->type == SDL_JOYHATMOTION) {
+            if (m->type != SRC_HAT || m->idx != e->jhat.hat) continue;
+            int on = (e->jhat.value & m->val) != 0;
+            if (on && !held[p]) press(p, 0);
+            else if (!on && held[p]) release(p);
+        } else if (e->type == SDL_JOYAXISMOTION) {
+            if (m->type != SRC_AXIS || m->idx != e->jaxis.axis) continue;
+            float v = (float)(e->jaxis.value - m->base) * (float)m->val / 32767.f;
+            if (v > .5f && !held[p]) press(p, 0);
+            else if (v < .25f && held[p]) release(p);
+        }
+    }
+}
+
+/* ---------- drawing ---------- */
+
+static float K;     /* screen pixels per unit; the screen is 768 units high */
+static void R(float x, float y, float w, float h, uint32_t c) { hud_rect(x * K, y * K, w * K, h * K, c); }
+static void F(float x, float y, float w, float h, uint32_t c) { hud_frame(x * K, y * K, w * K, h * K, K, c); }
+static float T(float x, float y, float s, uint32_t c, const char *str) { return hud_text(x * K, y * K, s * K, c, str) / K; }
+static float TW(float s, const char *str) { return hud_text_w(s * K, str) / K; }
+static void TR(float x, float y, float s, uint32_t c, const char *str) { T(x - TW(s, str), y, s, c, str); }
+
+static void fit_text(char *b, float size, float w)
+{
+    int n = (int)(w / (TW(size * 10, "M") / 10));
+    if (n < 3) n = 3;
+    if ((int)strlen(b) > n) { b[n] = 0; b[n - 1] = b[n - 2] = '.'; }
+}
+
+static void mmss(char *b, int n, double s)
+{
+    if (s <= 0) { snprintf(b, n, "-:--"); return; }
+    int t = (int)(s + .5);
+    if (t >= 3600) snprintf(b, n, "%d:%02d:%02d", t / 3600, t / 60 % 60, t % 60);
+    else snprintf(b, n, "%d:%02d", t / 60, t % 60);
+}
+
+static const char *base(const char *p) { const char *s = strrchr(p, '/'); return s ? s + 1 : p; }
+
+static void draw_list(float W, Item *list, int n, int r, const char *pick, uint32_t mark, const char *letter, const char *empty1, const char *empty2)
+{
+    char b[1000];
+    float lx = 24, lw = W - 48 - 340, rh = 40, sx = W - 24 - 316;
+    int vis = 15;
+    if (!n) {
+        T(lx, 100, 26, C_TEXT, empty1);
+        T(lx, 150, 20, C_DIM, empty2);
+        T(lx, 182, 20, C_DIM, "Then press Y to look through the card again.");
+        return;
+    }
+    int top = r - vis / 2;
+    if (top > n - vis) top = n - vis;
+    if (top < 0) top = 0;
+    pthread_mutex_lock(&mu);
+    for (int i = top; i < n && i < top + vis; i++) {
+        float y = 74 + (i - top) * rh;
+        int s = i == r, chosen = !strcmp(list[i].path, pick);
+        int bad = list[i].probed && !list[i].p.ok;
+        if (s) { R(lx - 8, y, lw + 16, rh - 2, 0xffb02e30u); R(lx - 8, y, 4, rh - 2, C_AMBER); }
+        float nx = lx + 8;
+        if (chosen) { R(nx, y + 7, 24, 24, mark); T(nx + 5.5f, y + 7, 22, 0x0b0b0cff, letter); nx += 32; }
+        if (list[i].probed) mmss(b, sizeof(b), list[i].p.dur); else snprintf(b, sizeof(b), "...");
+        if (bad) snprintf(b, sizeof(b), "can't use");
+        float dw = TW(18, b);
+        TR(lx + lw - 4, y + 9, 18, bad ? C_RED : C_DIM, b);
+        float room = lw - (nx - lx) - dw - 24;
+        snprintf(b, sizeof(b), "%s", list[i].name);
+        fit_text(b, 22, room * .66f);
+        float w = T(nx, y + 6, 22, bad ? C_DIM : s ? C_AMBER : C_TEXT, b);
+        snprintf(b, sizeof(b), "%s", list[i].folder);
+        fit_text(b, 15, room - w - 14);
+        if (room - w - 14 > 40) T(nx + w + 14, y + 11, 15, 0x5c5b57ff, b);
+    }
+    if (n > vis) { R(lx + lw + 12, 74, 4, vis * rh, 0x26262aff); R(lx + lw + 12, 74 + (float)top / n * vis * rh, 4, (float)vis / n * vis * rh, C_DIM); }
+    /* about the highlighted one */
+    Item *it = &list[r];
+    float y = 84;
+    F(sx - 14, 74, 330, 300, C_LINE);
+    snprintf(b, sizeof(b), "%s", it->name); fit_text(b, 20, 300); T(sx, y, 20, C_WHITE, b); y += 36;
+    if (it->probed) {
+        mmss(b, sizeof(b), it->p.dur); T(sx, y, 34, it->p.ok ? C_AMBER : C_DIM, b); y += 52;
+        snprintf(b, sizeof(b), "%s", it->p.desc); fit_text(b, 17, 300); T(sx, y, 17, it->p.ok ? C_TEXT : C_RED, b); y += 30;
+    } else { T(sx, y, 20, C_DIM, "looking..."); y += 82; }
+    T(sx, y, 15, C_DIM, "FOLDER"); y += 22;
+    snprintf(b, sizeof(b), "%s", it->path);
+    char *slash = strrchr(b, '/'); if (slash) *slash = 0;
+    const char *shown = b;
+    if (search_dir[0] && !strncmp(b, search_dir, strlen(search_dir))) shown = b + strlen(search_dir) + (b[strlen(search_dir)] == '/');
+    char sh[1000];
+    if (!shown[0]) shown = "(top of the card)";
+    int room = (int)(300 / TW(17, "M"));
+    if ((int)strlen(shown) > room) snprintf(sh, sizeof(sh), "..%s", shown + strlen(shown) - room + 2);   /* keep the end */
+    else snprintf(sh, sizeof(sh), "%s", shown);
+    T(sx, y, 17, C_TEXT, sh);
+    pthread_mutex_unlock(&mu);
+}
+
+static void draw_save(float W)
+{
+    char b[1000], c[64];
+    float lx = 40, vx = 230, y = 92;
+    int r = row[TAB_SAVE];
+    /* what's going in */
+    T(lx, y + 4, 17, C_DIM, "VIDEO");
+    if (pick_v[0]) {
+        snprintf(b, sizeof(b), "%s", base(pick_v)); fit_text(b, 24, W - vx - 180); T(vx, y, 24, C_TEXT, b);
+        mmss(c, sizeof(c), pick_vp.dur); TR(W - 40, y + 2, 22, C_TEAL, c);
+    } else T(vx, y, 24, C_DIM, "none yet: L1 to pick one");
+    y += 50;
+    T(lx, y + 4, 17, C_DIM, "SOUND");
+    if (pick_a[0]) {
+        snprintf(b, sizeof(b), "%s", base(pick_a)); fit_text(b, 24, W - vx - 180); T(vx, y, 24, C_TEXT, b);
+        mmss(c, sizeof(c), pick_ap.dur); TR(W - 40, y + 2, 22, C_AMBER, c);
+    } else T(vx, y, 24, C_DIM, "none yet: L1 to pick one");
+    y += 70;
+    R(lx - 16, y - 16, W - 2 * lx + 32, 1, C_LINE);
+
+    /* the choices */
+    const char *labels[S_COUNT] = { "LENGTH", "NUDGE", "" };
+    for (int i = 0; i < S_COUNT; i++) {
+        float ry = y + i * 92;
+        int s = i == r;
+        if (i == S_GO) {
+            int ready = pick_v[0] && pick_a[0];
+            uint32_t col = !ready ? C_LINE : s ? C_AMBER : 0x8a6a2aff;
+            R(lx - 16, ry, W - 2 * lx + 32, 70, s && ready ? 0xffb02e30u : 0);
+            F(lx - 16, ry, W - 2 * lx + 32, 70, col);
+            const char *m = ready ? "SAVE  -  press A" : "pick a video and a sound first";
+            T(W / 2 - TW(28, m) / 2, ry + 18, 28, ready ? (s ? C_AMBER : C_TEXT) : C_DIM, m);
+            continue;
+        }
+        if (s) { R(lx - 16, ry, W - 2 * lx + 32, 76, 0xffb02e20u); R(lx - 16, ry, 4, 76, C_AMBER); }
+        T(lx, ry + 12, 17, s ? C_AMBER : C_DIM, labels[i]);
+        if (i == S_LENGTH) {
+            snprintf(b, sizeof(b), "<  %s  >", FIT_NAME[fit]);
+            T(vx, ry + 6, 26, s ? C_WHITE : C_TEXT, b);
+            T(vx, ry + 44, 17, C_DIM, FIT_SAYS[fit]);
+        } else {
+            snprintf(b, sizeof(b), "<  %+.2f s  >", offset_ms / 1000.0);
+            T(vx, ry + 6, 26, s ? C_WHITE : C_TEXT, b);
+            T(vx, ry + 44, 17, C_DIM, offset_ms > 0 ? "Sound starts later than the picture   (X: back to 0)"
+                                     : offset_ms < 0 ? "Sound starts earlier (its start is cut)   (X: back to 0)"
+                                     : "Sound and picture start together   (hold to move faster)");
+        }
+    }
+    /* how long it'll be */
+    if (pick_v[0] && pick_a[0] && pick_vp.dur > 0 && pick_ap.dur > 0) {
+        double a = pick_ap.dur + offset_ms / 1000.0, v = pick_vp.dur;
+        double d = fit == FIT_VIDEO ? v : fit == FIT_AUDIO ? a : (a < v ? a : v);
+        mmss(c, sizeof(c), d);
+        snprintf(b, sizeof(b), "The new video will be about %s long", c);
+        T(W / 2 - TW(18, b) / 2, y + 3 * 92 - 10, 18, C_DIM, b);
+    }
+}
+
+static void draw_job(float W)
+{
+    char b[300], c[64];
+    float w = 640, x = W / 2 - w / 2, y = 250, h = 240;
+    R(0, 0, W, 768, 0x000000a0u);
+    R(x, y, w, h, 0x09090afau);
+    if (job.busy == 1) {
+        F(x, y, w, h, C_AMBER);
+        T(x + 40, y + 34, 30, C_AMBER, job.cancel ? "STOPPING" : "SAVING");
+        TR(x + w - 40, y + 40, 20, C_DIM, job.name);
+        R(x + 40, y + 104, w - 80, 26, 0x1c1c20ff);
+        R(x + 40, y + 104, (w - 80) * job.progress, 26, C_AMBER);
+        snprintf(b, sizeof(b), "%d%%", (int)(job.progress * 100));
+        T(x + 40, y + 146, 20, C_TEXT, b);
+        TR(x + w - 40, y + 186, 18, C_DIM, "B to stop");
+    } else {
+        F(x, y, w, h, job.ok ? C_TEAL : C_RED);
+        if (job.ok) {
+            T(x + 40, y + 34, 30, C_TEAL, "SAVED");
+            mmss(c, sizeof(c), job.dur);
+            snprintf(b, sizeof(b), "%s   %s long", job.name, c);
+            T(x + 40, y + 92, 24, C_WHITE, b);
+            snprintf(b, sizeof(b), "in Apps/STITCH/%s", out_dir);
+            T(x + 40, y + 132, 18, C_TEXT, b);
+            snprintf(b, sizeof(b), "took %.0f s", job.took < 1 ? 1 : job.took);
+            T(x + 40, y + 160, 16, C_DIM, b);
+        } else {
+            T(x + 40, y + 34, 30, C_RED, strcmp(job.err, "Stopped") ? "NOT SAVED" : "STOPPED");
+            snprintf(b, sizeof(b), "%s", job.err); fit_text(b, 20, w - 80);
+            T(x + 40, y + 96, 20, C_WHITE, b);
+            T(x + 40, y + 132, 16, C_DIM, "Nothing was written. Details are in stitch-log.txt.");
+        }
+        TR(x + w - 40, y + 196, 18, C_DIM, "A  OK");
+    }
+}
+
+static void draw(int sw, int sh, double now)
+{
+    K = sh / 768.f;
+    float W = sw / K;
+    char b[200];
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glViewport(0, 0, sw, sh);
+    glClearColor(.035f, .035f, .04f, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    hud_begin(sw, sh);
+    R(0, 0, W, 58, C_PANEL); R(0, 58, W, 1, C_LINE);
+    float x = T(24, 13, 30, C_AMBER, "STITCH") + 24 + 40;
+    for (int t = 0; t < TAB_COUNT; t++) {
+        int on = t == tab;
+        float w = TW(20, TAB_NAME[t]) + 32;
+        if (on) { R(x, 10, w, 38, 0xffb02e30u); R(x, 46, w, 2, C_AMBER); }
+        int done = (t == TAB_VIDEO && pick_v[0]) || (t == TAB_SOUND && pick_a[0]);
+        T(x + 16, 19, 20, on ? C_AMBER : done ? C_TEXT : C_DIM, TAB_NAME[t]);
+        if (done) R(x + w - 10, 16, 6, 6, t == TAB_VIDEO ? C_TEAL : C_AMBER);
+        x += w + 8;
+    }
+    if (tab == TAB_VIDEO) { snprintf(b, sizeof(b), "%d videos", nvids); TR(W - 24, 19, 18, C_DIM, b); }
+    if (tab == TAB_SOUND) { snprintf(b, sizeof(b), "%d sounds", nauds); TR(W - 24, 19, 18, C_DIM, b); }
+
+    if (tab == TAB_VIDEO)
+        draw_list(W, vids, nvids, row[tab], pick_v, C_TEAL, "V", "No videos found on the card",
+                  "Raster's recordings and any MP4 or MOV on the SD card show up here.");
+    else if (tab == TAB_SOUND)
+        draw_list(W, auds, nauds, row[tab], pick_a, C_AMBER, "S", "No sounds found on the card",
+                  "Copy WAV, AIFF, MP3, M4A or FLAC files anywhere on the SD card.");
+    else draw_save(W);
+
+    R(0, 700, W, 68, C_PANEL); R(0, 700, W, 1, C_LINE);
+    const char *hint = tab == TAB_SAVE ? "L1/R1 pages   up/down choose   left/right change   B back"
+                                       : "A choose   L1/R1 pages   Y look again   left/right jump";
+    T(24, 722, 20, C_TEXT, hint);
+    TR(W - 24, 725, 16, C_DIM, "hold L2+R2 to quit");
+    if (job.busy) draw_job(W);
+    if (toast[0] && now < toast_until && !job.busy) {
+        snprintf(b, sizeof(b), "%s", toast); fit_text(b, 22, W - 64);
+        float w = TW(22, b) + 40, tx = W / 2 - w / 2;
+        R(tx, 640, w, 42, 0x09090af8u); F(tx, 640, w, 42, C_AMBER);
+        T(tx + 20, 649, 22, C_WHITE, b);
+    }
+    hud_end();
+}
+
+#ifdef STITCH_TEST
+/* the tests: press buttons by script and save pictures of the screen (test/run-ui.sh) */
+static void test_shot(int sw, int sh, const char *name)
+{
+    static unsigned char px[2048 * 1536 * 4];
+    if (sw * sh * 4 > (int)sizeof(px)) return;
+    glReadPixels(0, 0, sw, sh, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    char p[300]; snprintf(p, sizeof(p), "shots/%s.ppm", name);
+    FILE *f = fopen(p, "wb"); if (!f) return;
+    fprintf(f, "P6 %d %d 255\n", sw, sh);
+    for (int y = sh - 1; y >= 0; y--) for (int x = 0; x < sw; x++) fwrite(px + (y * sw + x) * 4, 1, 3, f);
+    fclose(f);
+}
+static void tap(int b) { press(b, 0); release(b); }
+static void test_tick(int fr, int sw, int sh)
+{
+    static int wait_result;
+    switch (fr) {
+    case 30: test_shot(sw, sh, "1-video"); tap(B_DOWN); tap(B_A); break;
+    case 40: tap(B_DOWN); break;
+    case 60: test_shot(sw, sh, "2-sound"); tap(B_A); break;
+    case 70: tap(B_DOWN); for (int i = 0; i < 25; i++) tap(B_RIGHT); break;
+    case 80: test_shot(sw, sh, "3-save"); tap(B_UP); tap(B_RIGHT); tap(B_DOWN); tap(B_DOWN); break;
+    case 90: test_shot(sw, sh, "4-save-loop"); tap(B_A); break;
+    case 91: test_shot(sw, sh, "5-saving"); wait_result = 1; break;
+    }
+    if (wait_result && job.busy == 2) { test_shot(sw, sh, "6-saved"); wait_result = 0; running = 0; }
+    if (fr > 3000) running = 0;
+}
+#endif
+
+/* ---------- start ---------- */
+
+static void *gl_getproc(const char *n) { return SDL_GL_GetProcAddress(n); }
+
+int main(int argc, char **argv)
+{
+    (void)argc; (void)argv;
+    signal(SIGTERM, on_signal);
+    signal(SIGINT, on_signal);
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    nlog_open("stitch-log.txt");
+    nlog("STITCH %s", VERSION);
+    load_config();
+    if (!search_dir[0]) {
+        struct stat st;
+        snprintf(search_dir, sizeof(search_dir), "%s", stat("/mnt/SDCARD", &st) == 0 ? "/mnt/SDCARD" : "..");
+    }
+
+    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER | SDL_INIT_JOYSTICK) != 0) {
+        nlog("SDL_Init failed: %s", SDL_GetError());
+        return 1;
+    }
+    perf0 = SDL_GetPerformanceCounter();
+    SDL_GameControllerAddMappingsFromFile("gamecontrollerdb.txt");
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
+    SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
+    SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 0);
+    SDL_Window *win = SDL_CreateWindow("STITCH", SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED, 1024, 768,
+                                       SDL_WINDOW_OPENGL | SDL_WINDOW_FULLSCREEN_DESKTOP);
+    if (!win) win = SDL_CreateWindow("STITCH", 0, 0, 1024, 768, SDL_WINDOW_OPENGL);
+    if (!win) { nlog("window failed: %s", SDL_GetError()); return 1; }
+    SDL_ShowCursor(SDL_DISABLE);
+    SDL_GLContext ctx = SDL_GL_CreateContext(win);
+    if (!ctx) { nlog("no OpenGL ES 2 on this system: %s", SDL_GetError()); return 1; }
+    const char *miss = gl_load(gl_getproc);
+    if (miss) { nlog("graphics: missing %s", miss); return 1; }
+    int vs = SDL_GL_SetSwapInterval(1);
+    int sw, sh;
+    SDL_GL_GetDrawableSize(win, &sw, &sh);
+    nlog("video driver %s, screen %dx%d", SDL_GetCurrentVideoDriver(), sw, sh);
+    if (!hud_init()) { nlog("hud failed"); return 1; }
+
+    SDL_GameController *pad = NULL;
+    SDL_Joystick *joy = NULL;
+    load_pad();
+    for (int i = 0; i < SDL_NumJoysticks(); i++) {
+        nlog("  pad %d: %s (mapped: %s)", i, SDL_JoystickNameForIndex(i), SDL_IsGameController(i) ? "yes" : "no");
+        if (!pad && !joy) {
+            if (!pad_learned && SDL_IsGameController(i)) pad = SDL_GameControllerOpen(i);
+            else joy = SDL_JoystickOpen(i);
+        }
+    }
+    scan();
+    set_want();
+
+    while (running) {
+        SDL_Event e;
+        while (SDL_PollEvent(&e)) {
+            switch (e.type) {
+            case SDL_QUIT: running = 0; break;
+            case SDL_KEYDOWN: if (!e.key.repeat) press(key_to_btn(e.key.keysym.sym), 0); break;
+            case SDL_KEYUP: release(key_to_btn(e.key.keysym.sym)); break;
+            case SDL_CONTROLLERBUTTONDOWN: press(cbutton_to_btn(e.cbutton.button), 0); break;
+            case SDL_CONTROLLERBUTTONUP: release(cbutton_to_btn(e.cbutton.button)); break;
+            case SDL_CONTROLLERAXISMOTION:
+                if (e.caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERLEFT) trigger(B_L2, e.caxis.value);
+                if (e.caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERRIGHT) trigger(B_R2, e.caxis.value);
+                break;
+            case SDL_JOYBUTTONDOWN:
+            case SDL_JOYBUTTONUP:
+                if (pad) break;
+                if (pad_learned) { pad_raw_event(&e); break; }
+                for (int b = 0; b < B_COUNT; b++)
+                    if (raw_btn[b] == e.jbutton.button) { if (e.type == SDL_JOYBUTTONDOWN) press(b, 0); else release(b); }
+                break;
+            case SDL_JOYHATMOTION:
+                if (pad) break;
+                if (pad_learned) { pad_raw_event(&e); break; }
+                {
+                    Uint8 v = e.jhat.value;
+                    int want[4] = { !!(v & SDL_HAT_UP), !!(v & SDL_HAT_DOWN), !!(v & SDL_HAT_LEFT), !!(v & SDL_HAT_RIGHT) };
+                    for (int i = 0; i < 4; i++) {
+                        if (want[i] && !held[B_UP + i]) press(B_UP + i, 0);
+                        if (!want[i] && held[B_UP + i]) release(B_UP + i);
+                    }
+                }
+                break;
+            case SDL_JOYAXISMOTION:
+                if (pad) break;
+                if (pad_learned) { pad_raw_event(&e); break; }
+                if (e.jaxis.axis == raw_l2_axis) trigger(B_L2, e.jaxis.value);
+                if (e.jaxis.axis == raw_r2_axis) trigger(B_R2, e.jaxis.value);
+                break;
+            case SDL_JOYDEVICEADDED: if (!pad && !joy) joy = SDL_JoystickOpen(e.jdevice.which); break;
+            case SDL_CONTROLLERDEVICEADDED:
+                if (!pad && !pad_learned) { pad = SDL_GameControllerOpen(e.cdevice.which); if (pad && joy) { SDL_JoystickClose(joy); joy = NULL; } }
+                break;
+            }
+        }
+        double now = clock_now();
+        repeats(now);
+        job_tick();
+        picks_tick();
+        draw(sw, sh, now);
+#ifdef STITCH_TEST
+        { static int tf; test_tick(++tf, sw, sh); }
+#endif
+        SDL_GL_SwapWindow(win);
+        double spent = clock_now() - now, want = job.busy == 1 ? 1.0 / 20 : 1.0 / 60;   /* lighter while saving */
+        if (vs != 0 || job.busy == 1) { if (spent < want) SDL_Delay((Uint32)((want - spent) * 1000)); }
+    }
+
+    if (job.busy == 1) { job.cancel = 1; pthread_join(job.th, NULL); }
+    probe_stop();
+    if (pad) SDL_GameControllerClose(pad);
+    if (joy) SDL_JoystickClose(joy);
+    SDL_GL_DeleteContext(ctx);
+    SDL_Quit();
+    sync();
+    nlog("bye");
+    nlog_close();
+    return 0;
+}

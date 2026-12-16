@@ -1,0 +1,28 @@
+STITCH - put your sound under a video, on the TrimUI Brick Pro
+
+1. VIDEO page: pick a video (Raster's recordings, or any MP4/MOV on the card).
+2. SOUND page: pick a sound (WAV, AIFF, MP3, M4A, FLAC, OGG) from anywhere on the card.
+3. SAVE page: choose the length and the nudge, then press A.
+
+The finished video goes in Apps/STITCH/output (st_001.mp4, st_002.mp4 ...).
+The picture is copied exactly as it is, so nothing is lost and it's quick.
+The sound becomes AAC, which plays on every phone, iPad and computer.
+Your original files are never changed.
+
+LENGTH
+  Video length  - the sound is cut, or filled with silence, to fit the video
+  Sound length  - the video loops (or is cut) to fit the sound
+  Shorter one   - it ends when the shorter of the two ends
+
+NUDGE
+  Moves the sound later (+) or earlier (-) against the picture.
+  Tap left/right for 0.01 s, hold to move faster. X puts it back to 0.
+
+BUTTONS
+  L1 / R1     change page          A        choose / save
+  up / down   move                 B        back (or stop saving)
+  left/right  change / jump 10     Y        look through the card again
+  START       save from any page   L2 + R2  hold to quit
+
+Settings are in controls.cfg. If something goes wrong, stitch-log.txt says why.
+Uses FFmpeg (LGPL 2.1), see the licenses folder.
