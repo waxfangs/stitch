@@ -1,6 +1,6 @@
 /* STITCH - listening to a sound (see play.h). A thread decodes it into a ring of
  * samples a little ahead; the sound card's callback takes them from there. The
- * output is opened the way SKIFF and GRAFT do it on the Brick Pro. */
+ * adapter is opened the way SKIFF and GRAFT do it, the Brick's own output as games do. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -165,6 +165,22 @@ static SDL_AudioDeviceID open_one(const char *alsa, const char *label)
     return id;
 }
 
+/* once: how the Brick's own sound is set, for when the speaker stays quiet */
+static void note_setup(void)
+{
+    static int once;
+    if (once++) return;
+    FILE *p = popen("cat /proc/asound/cards; for f in /etc/asound.conf /sys/class/speaker/*; do "
+                    "[ -f $f ] && [ -r $f ] && echo \"$f:\" && head -n 40 $f; done; amixer scontents | grep -E \"^Simple|%|\\[o|Item0\"", "r");
+    if (!p) return;
+    char line[200];
+    for (int n = 0; n < 160 && fgets(line, sizeof(line), p); n++) {
+        line[strcspn(line, "\r\n")] = 0;
+        nlog("  sound setup: %s", line);
+    }
+    pclose(p);
+}
+
 /* the cards, straight from the kernel: " 1 [Device         ]: USB-Audio - USB Audio Device" */
 static SDL_AudioDeviceID open_best(void)
 {
@@ -186,7 +202,16 @@ static SDL_AudioDeviceID open_best(void)
         }
         fclose(f);
     }
-    for (int want = 1; want >= 0; want--)
+    for (int want = 1; want >= 0; want--) {
+        if (!want) {
+            /* the Brick itself: the system's own output first, as games do. Going straight
+             * to the card played in headphones, but the speaker stayed silent. */
+            adapter = 0;
+            set_gain();
+            note_setup();
+            SDL_AudioDeviceID id = open_one(NULL, "the system's output");
+            if (id) return id;
+        }
         for (int i = 0; i < n; i++) {
             if (usb[i] != want) continue;
             adapter = want;
@@ -202,9 +227,8 @@ static SDL_AudioDeviceID open_best(void)
                 return id;
             }
         }
-    adapter = 0;
-    set_gain();
-    return open_one(NULL, "the system's output");
+    }
+    return 0;
 }
 
 /* ---------- from the main loop ---------- */
