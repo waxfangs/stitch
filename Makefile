@@ -6,7 +6,7 @@ ifeq ($(shell uname -m),aarch64)
 CFLAGS += -mcpu=cortex-a53
 endif
 FF  ?= third/ffmpeg-arm64
-SRC  = main.c stitch.c still.c play.c level.c volkeys.c linemix.c send.c qr.c hud.c gl.c log.c
+SRC  = main.c stitch.c still.c watch.c play.c level.c volkeys.c linemix.c send.c qr.c hud.c gl.c log.c
 FFLIBS = $(FF)/lib/libavformat.a $(FF)/lib/libavcodec.a $(FF)/lib/libswresample.a $(FF)/lib/libswscale.a $(FF)/lib/libavutil.a
 
 stitch: $(SRC) $(wildcard *.h)
@@ -27,7 +27,11 @@ stitchtest: test/stitchtest.c stitch.c level.c stitch.h level.h
 sendtest: test/sendtest.c send.c qr.c send.h qr.h
 > $(CC) $(CFLAGS) -o $@ test/sendtest.c send.c qr.c -lpthread
 
+# plays a video without a screen and says how well it kept up
+watchtest: test/watchtest.c watch.c still.c watch.h still.h pic.h
+> $(CC) $(CFLAGS) -I$(FF)/include -o $@ test/watchtest.c watch.c still.c $(FFLIBS) -lpthread -lm
+
 clean:
-> rm -rf stitch dist stitchtest sendtest
+> rm -rf stitch dist stitchtest sendtest watchtest
 
 .PHONY: trimui clean

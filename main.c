@@ -21,13 +21,14 @@
 #include "stitch.h"
 #include "still.h"
 #include "play.h"
+#include "watch.h"
 #include "volkeys.h"
 #include "level.h"
 #include "linemix.h"
 #include "send.h"
 #include "qr.h"
 
-#define VERSION "0.3.0"
+#define VERSION "0.4.0"
 
 enum { B_UP, B_DOWN, B_LEFT, B_RIGHT, B_A, B_B, B_X, B_Y,
        B_L1, B_R1, B_L2, B_R2, B_START, B_SELECT, B_MENU, B_L3, B_COUNT };
@@ -170,6 +171,8 @@ static void light_end(void)
     if (lcd_was > 0 && lcd_was <= 255) lcd(LCD_SET, lcd_was);
     remove(".light-was");
 }
+
+static float K = 1;     /* screen pixels per unit; the screen is 768 units high */
 
 /* ---------- the files on the card ---------- */
 
@@ -440,6 +443,7 @@ static void scan(void)
     level_collect(1);
     for (int i = 0; i < NLEVELS; i++) levels[i].path[0] = 0;
     play_stop();
+    watch_stop();
     for (int i = 0; i < nvids; i++) { free(vids[i].path); free(vids[i].name); free(vids[i].folder); }
     for (int i = 0; i < nauds; i++) { free(auds[i].path); free(auds[i].name); free(auds[i].folder); }
     nvids = nauds = 0;
@@ -491,6 +495,7 @@ static void start_save(void)
     if (!pick_v[0]) { say("Pick a video first"); return; }
     if (!pick_a[0]) { say("Pick a sound first"); return; }
     play_stop();
+    watch_stop();
     mkdir(out_dir, 0755);
     int n;
     for (n = 1; n < 10000; n++) {
@@ -629,6 +634,46 @@ static void listen_tick(double now)
     if (steps && play_on_adapter()) say("Volume %d%%", play_volume(steps));
 }
 
+/* ---------- the highlighted video, playing in the still's place ---------- */
+
+static struct { GLuint tex; int w, h, tw, th; double pos; } wv;      /* w is 0 until its first picture is there */
+
+/* X on the VIDEO page: play it, or stop */
+static void watch_x(void)
+{
+    if (watch_on()) { watch_stop(); return; }
+    if (!nvids) return;
+    Still *s = still_for(vids[row[TAB_VIDEO]].path);
+    if (s && !s->w) { say("Can't play that one: %s", s->why); return; }
+    wv.w = 0; wv.pos = 0;
+    if (!watch_start(vids[row[TAB_VIDEO]].path, (int)(STILL_W * K), (int)(STILL_H * K))) say("Can't play that one");
+}
+
+/* it only plays while its file is the highlighted one; takes the picture that's due */
+static void watch_tick(void)
+{
+    if (!watch_on()) return;
+    if (tab != TAB_VIDEO || job.busy || !nvids || strcmp(watch_path(), vids[row[TAB_VIDEO]].path)) { watch_stop(); return; }
+    char why[60];
+    if (watch_failed(why, sizeof(why))) { watch_stop(); say("Can't play that one: %s", why); return; }
+    int w, h;
+    const uint8_t *px = watch_take(&w, &h, &wv.pos);
+    if (!px) return;
+    if (!wv.tex) glGenTextures(1, &wv.tex);
+    glBindTexture(GL_TEXTURE_2D, wv.tex);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    if (w != wv.tw || h != wv.th) {
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+        wv.tw = w; wv.th = h;
+    } else glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    watch_give();
+    wv.w = w; wv.h = h;
+}
+
 static void nudge(int by)
 {
     offset_ms += by;
@@ -699,6 +744,7 @@ static void press(int b, int rep)
         if (rep) break;
         if (tab == TAB_SAVE) { offset_ms = 0; say("Nudge back to 0"); }
         else if (tab == TAB_SOUND) listen();
+        else if (tab == TAB_VIDEO) watch_x();
         break;
     case B_Y: if (!rep && tab != TAB_SAVE) { scan(); if (tab == TAB_SEND) { send_err[0] = 0; send_offer(); } say("Looked through the card again: %d videos, %d sounds", nvids, nauds); } break;
     case B_START: if (!rep && tab != TAB_SEND) start_save(); break;
@@ -797,7 +843,6 @@ static void pad_raw_event(const SDL_Event *e)
 
 /* ---------- drawing ---------- */
 
-static float K;     /* screen pixels per unit; the screen is 768 units high */
 static void R(float x, float y, float w, float h, uint32_t c) { hud_rect(x * K, y * K, w * K, h * K, c); }
 static void F(float x, float y, float w, float h, uint32_t c) { hud_frame(x * K, y * K, w * K, h * K, K, c); }
 static float T(float x, float y, float s, uint32_t c, const char *str) { return hud_text(x * K, y * K, s * K, c, str) / K; }
@@ -863,14 +908,23 @@ static void draw_list(float W, int isv, Item *list, int n, int r, const char *pi
     if (isv) {
         Still *s = still_for(it->path);
         float bx = sx;
+        int me = watch_on() && !strcmp(watch_path(), it->path);
         R(bx, y, STILL_W, STILL_H, 0x000000ff);
-        if (s && s->w) {
+        if (me && wv.w) {
+            float w = wv.w / K, h = wv.h / K;
+            hud_image(wv.tex, (int)((bx + (STILL_W - w) / 2) * K), (int)((y + (STILL_H - h) / 2) * K), wv.w, wv.h);
+            float part = it->probed && it->p.dur > 0 ? (float)(wv.pos / it->p.dur) : 0;
+            if (part > 1) part = 1;
+            R(sx, y + STILL_H + 4, STILL_W, 5, 0x1c1c20ff);
+            R(sx, y + STILL_H + 4, STILL_W * part, 5, C_TEAL);
+        } else if (s && s->w) {
             float w = s->w / K, h = s->h / K;
             hud_image(s->tex, (int)((bx + (STILL_W - w) / 2) * K), (int)((y + (STILL_H - h) / 2) * K), s->w, s->h);
         } else {
             const char *m = s ? s->why : "...";
             T(bx + (STILL_W - TW(17, m)) / 2, y + STILL_H / 2 - 10, 17, C_DIM, m);
         }
+        if (!s || s->w) T(sx, 508, 20, me ? C_TEAL : C_TEXT, me ? "X  stop" : "X  play");
         y += STILL_H + 16;
     }
     snprintf(b, sizeof(b), "%s", it->name); fit_text(b, 20, 300); T(sx, y, 20, C_WHITE, b); y += 36;
@@ -1111,7 +1165,7 @@ static void draw(int sw, int sh, double now)
     const char *hint = tab == TAB_SEND ? "L1/R1 pages   Y look through the card again   B back"
                      : tab == TAB_SAVE ? "L1/R1 pages   up/down choose   left/right change   B back"
                      : tab == TAB_SOUND ? "A choose   X listen   L1/R1 pages   Y look again   left/right jump"
-                                        : "A choose   L1/R1 pages   Y look again   left/right jump";
+                                        : "A choose   X play   L1/R1 pages   Y look again   left/right jump";
     T(24, 722, 20, C_TEXT, hint);
     TR(W - 24, 725, 16, C_DIM, "hold L2+R2 to quit");
     if (job.busy) draw_job(W);
@@ -1153,7 +1207,10 @@ static void test_tick(int fr, int sw, int sh)
         return;
     }
     switch (fr) {
-    case 60: test_shot(sw, sh, "1-video"); tap(B_DOWN); tap(B_A); break;
+    case 30: tap(B_X); break;
+    case 55: test_shot(sw, sh, "1-video-playing"); break;
+    case 60: test_shot(sw, sh, "1-video"); if (!watch_on()) nlog("TEST: it isn't playing"); tap(B_DOWN); tap(B_A); break;
+    case 65: if (watch_on()) nlog("TEST: it still plays on another page"); break;
     case 70: tap(B_X); break;
     case 130: test_shot(sw, sh, "2-sound-playing"); tap(B_DOWN); break;
     case 150: test_shot(sw, sh, "2-sound"); tap(B_X); break;
@@ -1287,6 +1344,7 @@ int main(int argc, char **argv)
         job_tick();
         picks_tick();
         listen_tick(now);
+        watch_tick();
         send_tick();
         level_tick(now, job.busy ? NULL : tab == TAB_SOUND && nauds ? auds[row[TAB_SOUND]].path : pick_a);
         still_tick(now, tab == TAB_VIDEO && !job.busy, sh / 768.f);
@@ -1303,6 +1361,7 @@ int main(int argc, char **argv)
     send_stop();
     probe_stop();
     play_end();
+    watch_stop();
     still_collect(1);
     level_collect(1);
     light_end();

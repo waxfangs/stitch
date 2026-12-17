@@ -2,6 +2,7 @@ STITCH - put your sound under a video, on the TrimUI Brick Pro
 
 1. VIDEO page: pick a video (Raster's recordings, or any MP4/MOV on the card).
    A still from the highlighted one shows on the right.
+   Press X to play it there, without its sound, round and round; X again, or moving on, stops it.
 2. SOUND page: pick a sound (WAV, AIFF, MP3, M4A, FLAC, OGG) from anywhere on the card.
    Press X to hear it first; X again, or moving on, stops it.
 3. SAVE page: choose the length and the nudge, then press A.
@@ -45,7 +46,7 @@ BUTTONS
   L1 / R1     change page          A        choose / save
   up / down   move                 B        back (or stop saving)
   left/right  change / jump 10     Y        look through the card again
-  X           listen / stop (SOUND page), nudge back to 0 (SAVE page)
+  X           play / stop (VIDEO and SOUND pages), nudge back to 0 (SAVE page)
   START       save from any page   L2 + R2  hold to quit
   click the left stick: the screen normal, bright or brightest (it's remembered)
 
