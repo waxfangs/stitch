@@ -24,8 +24,10 @@
 #include "volkeys.h"
 #include "level.h"
 #include "linemix.h"
+#include "send.h"
+#include "qr.h"
 
-#define VERSION "0.2.2"
+#define VERSION "0.3.0"
 
 enum { B_UP, B_DOWN, B_LEFT, B_RIGHT, B_A, B_B, B_X, B_Y,
        B_L1, B_R1, B_L2, B_R2, B_START, B_SELECT, B_MENU, B_L3, B_COUNT };
@@ -171,11 +173,11 @@ static void light_end(void)
 
 /* ---------- the files on the card ---------- */
 
-enum { TAB_VIDEO, TAB_SOUND, TAB_SAVE, TAB_COUNT };
-static const char *TAB_NAME[TAB_COUNT] = { "VIDEO", "SOUND", "SAVE" };
+enum { TAB_VIDEO, TAB_SOUND, TAB_SAVE, TAB_SEND, TAB_COUNT };
+static const char *TAB_NAME[TAB_COUNT] = { "VIDEO", "SOUND", "SAVE", "SEND" };
 static int tab, row[TAB_COUNT];
 
-typedef struct { char *path, *name, *folder; time_t when; int probed; Probe p; } Item;
+typedef struct { char *path, *name, *folder; time_t when; long long size; int probed; Probe p; } Item;
 #define MAX_ITEMS 600
 static Item vids[MAX_ITEMS], auds[MAX_ITEMS];
 static int nvids, nauds;
@@ -201,12 +203,12 @@ static int skip_dir(const char *n)
     return 0;
 }
 
-static void add(Item *list, int *n, const char *path, const char *name, const char *folder, time_t when)
+static void add(Item *list, int *n, const char *path, const char *name, const char *folder, time_t when, long long size)
 {
     if (*n >= MAX_ITEMS) return;
     Item *it = &list[(*n)++];
     memset(it, 0, sizeof(*it));
-    it->path = strdup(path); it->name = strdup(name); it->folder = strdup(folder); it->when = when;
+    it->path = strdup(path); it->name = strdup(name); it->folder = strdup(folder); it->when = when; it->size = size;
 }
 
 static void walk(const char *dir, int depth)
@@ -225,10 +227,18 @@ static void walk(const char *dir, int depth)
         if (stat(p, &st) != 0) continue;
         if (S_ISDIR(st.st_mode)) { if (depth < max_depth && !skip_dir(e->d_name)) walk(p, depth + 1); continue; }
         if (!S_ISREG(st.st_mode) || st.st_size < 1000) continue;
-        if (ext_in(e->d_name, VEXT)) add(vids, &nvids, p, e->d_name, folder, st.st_mtime);
-        else if (ext_in(e->d_name, AEXT)) add(auds, &nauds, p, e->d_name, folder, st.st_mtime);
+        if (ext_in(e->d_name, VEXT)) add(vids, &nvids, p, e->d_name, folder, st.st_mtime, st.st_size);
+        else if (ext_in(e->d_name, AEXT)) add(auds, &nauds, p, e->d_name, folder, st.st_mtime, st.st_size);
     }
     closedir(d);
+}
+
+/* a folder's place on the card, without the card's own long name */
+static const char *on_card(const char *dir)
+{
+    size_t n = strlen(search_dir);
+    if (!n || strncmp(dir, search_dir, n)) return dir;
+    return dir + n + (dir[n] == '/');
 }
 
 static int newest_first(const void *a, const void *b)
@@ -519,6 +529,65 @@ static void set_want(void)
     want_a = row[TAB_SOUND];
 }
 
+/* ---------- sending ---------- */
+
+/* everything on the card, and the finished videos (looked up again each time) */
+static void send_offer(void)
+{
+    static Item done[MAX_ITEMS];
+    int n = 0;
+    DIR *d = opendir(out_dir);
+    struct dirent *e;
+    while (d && (e = readdir(d))) {
+        char p[900];
+        struct stat st;
+        if (!ext_in(e->d_name, VEXT)) continue;
+        snprintf(p, sizeof(p), "%s/%s", out_dir, e->d_name);
+        if (stat(p, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= 1000) add(done, &n, p, e->d_name, "", st.st_mtime, st.st_size);
+    }
+    if (d) closedir(d);
+    qsort(done, n, sizeof(Item), newest_first);
+    send_list_begin();
+    for (int i = 0; i < n; i++) {
+        send_list_add(SEND_DONE, done[i].path, "", done[i].size, done[i].when);
+        free(done[i].path); free(done[i].name); free(done[i].folder);
+    }
+    for (int k = 0; k < 2; k++)
+        for (int i = 0; i < (k ? nauds : nvids); i++) {
+            const Item *it = &(k ? auds : vids)[i];
+            char dir[900];
+            snprintf(dir, sizeof(dir), "%s", it->path);
+            char *slash = strrchr(dir, '/');
+            if (slash) *slash = 0;
+            send_list_add(k ? SEND_SOUND : SEND_VIDEO, it->path, on_card(dir), it->size, it->when);
+        }
+    send_list_end();
+}
+
+static char send_err[100];
+static double leave_until;
+
+/* the web page is there only while this page is */
+static void send_tick(void)
+{
+    if (tab != TAB_SEND) { if (send_on()) send_stop(); send_err[0] = 0; return; }
+    if (send_on() || send_err[0]) return;
+    send_offer();
+    send_start(send_err, sizeof(send_err));
+}
+
+/* leaving cuts off a download, so that takes a second press */
+static int may_leave(void)
+{
+    SendState st;
+    if (tab != TAB_SEND || !send_on()) return 1;
+    send_state(&st);
+    if (!st.going || clock_now() < leave_until) return 1;
+    leave_until = clock_now() + 3;
+    say("Still sending. Press again to stop it");
+    return 0;
+}
+
 static void choose(Item *it, int isv)
 {
     pthread_mutex_lock(&mu);
@@ -577,15 +646,16 @@ static void press(int b, int rep)
         return;
     }
     if (job.busy == 2) {                              /* the result: any button closes it */
+        if (!rep && b == B_R1 && job.ok) { job.busy = 0; tab = TAB_SEND; return; }
         if (!rep && (b == B_A || b == B_B || b == B_START)) {
             job.busy = 0;                             /* (finished videos aren't in the lists, so no new look needed) */
         }
         return;
     }
-    int n = tab == TAB_VIDEO ? nvids : tab == TAB_SOUND ? nauds : S_COUNT;
+    int n = tab == TAB_VIDEO ? nvids : tab == TAB_SOUND ? nauds : tab == TAB_SAVE ? S_COUNT : 0;
     switch (b) {
-    case B_L1: if (!rep) tab = (tab + TAB_COUNT - 1) % TAB_COUNT; break;
-    case B_R1: if (!rep) tab = (tab + 1) % TAB_COUNT; break;
+    case B_L1: if (!rep && may_leave()) tab = (tab + TAB_COUNT - 1) % TAB_COUNT; break;
+    case B_R1: if (!rep && may_leave()) tab = (tab + 1) % TAB_COUNT; break;
     case B_UP: if (n) row[tab] = (row[tab] + n - 1) % n; break;
     case B_DOWN: if (n) row[tab] = (row[tab] + 1) % n; break;
     case B_LEFT: case B_RIGHT: {
@@ -604,7 +674,7 @@ static void press(int b, int rep)
     }
     case B_A:
         if (rep) break;
-        if (tab != TAB_SAVE && (tab == TAB_VIDEO ? nvids : nauds)) {
+        if (tab < TAB_SAVE && (tab == TAB_VIDEO ? nvids : nauds)) {
             Item *it = &(tab == TAB_VIDEO ? vids : auds)[row[tab]];
             if (it->probed && !it->p.ok) { say("Can't use that one: %s", it->p.desc); break; }
         }
@@ -624,14 +694,14 @@ static void press(int b, int rep)
             else row[tab] = S_GO;
         }
         break;
-    case B_B: if (!rep && tab > 0) tab--; break;
+    case B_B: if (!rep && tab > 0 && may_leave()) tab--; break;
     case B_X:
         if (rep) break;
         if (tab == TAB_SAVE) { offset_ms = 0; say("Nudge back to 0"); }
         else if (tab == TAB_SOUND) listen();
         break;
-    case B_Y: if (!rep && tab != TAB_SAVE) { scan(); say("Looked through the card again: %d videos, %d sounds", nvids, nauds); } break;
-    case B_START: if (!rep) start_save(); break;
+    case B_Y: if (!rep && tab != TAB_SAVE) { scan(); if (tab == TAB_SEND) { send_err[0] = 0; send_offer(); } say("Looked through the card again: %d videos, %d sounds", nvids, nauds); } break;
+    case B_START: if (!rep && tab != TAB_SEND) start_save(); break;
     }
     set_want();
 }
@@ -811,8 +881,7 @@ static void draw_list(float W, int isv, Item *list, int n, int r, const char *pi
     T(sx, y, 15, C_DIM, "FOLDER"); y += 22;
     snprintf(b, sizeof(b), "%s", it->path);
     char *slash = strrchr(b, '/'); if (slash) *slash = 0;
-    const char *shown = b;
-    if (search_dir[0] && !strncmp(b, search_dir, strlen(search_dir))) shown = b + strlen(search_dir) + (b[strlen(search_dir)] == '/');
+    const char *shown = on_card(b);
     char sh[1000];
     if (!shown[0]) shown = "(top of the card)";
     int room = (int)(300 / TW(17, "M"));
@@ -909,6 +978,64 @@ static void draw_save(float W)
     }
 }
 
+static void draw_send(float W, double now)
+{
+    static uint8_t qr[QR_N][QR_N];
+    static char qr_of[64];
+    char b[200];
+    const char *url = send_url(now);
+    float side = 400, x = 40, y = 92, tx = x + side + 44;
+    SendState st;
+    if (!send_on() || !url[0]) {
+        T(x, 110, 30, C_TEXT, send_on() ? "No Wi-Fi right now" : send_err[0] ? send_err : "...");
+        T(x, 170, 20, C_DIM, send_on() ? "Turn Wi-Fi on in the Brick's own settings, then come back here."
+                                       : "Press Y to try again.");
+        if (send_on()) T(x, 202, 20, C_DIM, "This page shows the code as soon as there's a connection.");
+        return;
+    }
+    if (strcmp(url, qr_of)) { if (!qr_make(url, qr)) memset(qr, 0, sizeof(qr)); snprintf(qr_of, sizeof(qr_of), "%s", url); }
+    /* whole screen pixels, so every square is as sharp as can be */
+    int one = (int)(side * K) / (QR_N + 8), x0 = (int)(x * K), y0 = (int)(y * K), all = one * (QR_N + 8);
+    hud_rect(x0, y0, all, all, 0xffffffffu);
+    for (int r = 0; r < QR_N; r++)
+        for (int c = 0; c < QR_N; c++) {
+            int n = 0;
+            while (c + n < QR_N && qr[r][c + n]) n++;
+            if (n) hud_rect(x0 + (c + 4) * one, y0 + (r + 4) * one, n * one, one, 0x000000ffu);
+            c += n;
+        }
+    send_state(&st);
+    T(tx, y, 26, C_AMBER, "Send to your iPad");
+    T(tx, y + 54, 19, C_TEXT, "1. Same Wi-Fi as the Brick");
+    T(tx, y + 88, 19, C_TEXT, "2. Scan this with the camera");
+    T(tx, y + 122, 19, C_TEXT, "3. Tap Download");
+    T(tx, y + 176, 15, C_DIM, "OR TYPE THIS IN SAFARI");
+    snprintf(b, sizeof(b), "%s", url + 7);              /* without the http:// */
+    float s = 26, room = W - tx - 24;
+    if (TW(s, b) > room) s *= room / TW(s, b);
+    T(tx, y + 200, s, C_TEAL, b);
+    T(tx, y + 262, 15, C_DIM, "Only this Wi-Fi can reach it, and only");
+    T(tx, y + 284, 15, C_DIM, "with the code, while this page is open.");
+    T(tx, y + 306, 15, C_DIM, "Your files are never changed.");
+
+    float ay = y + side + 24, aw = W - 2 * x;
+    R(x, ay - 12, aw, 1, C_LINE);
+    if (st.going) {
+        for (int i = 0; i < st.going && i < SEND_SHOW; i++) {
+            float ry = ay + i * 50;
+            snprintf(b, sizeof(b), "%s", st.now[i].name); fit_text(b, 20, aw - 100);
+            T(x, ry, 20, C_WHITE, b);
+            snprintf(b, sizeof(b), "%d%%", (int)(st.now[i].part * 100)); TR(x + aw, ry, 20, C_AMBER, b);
+            R(x, ry + 30, aw, 8, 0x1c1c20ff);
+            R(x, ry + 30, aw * st.now[i].part, 8, C_AMBER);
+        }
+    } else if (st.sent) {
+        snprintf(b, sizeof(b), "Sent: %s", st.last); fit_text(b, 22, aw);
+        T(x, ay + 8, 22, C_TEAL, b);
+        if (st.sent > 1) { snprintf(b, sizeof(b), "%d files so far", st.sent); T(x, ay + 44, 17, C_DIM, b); }
+    } else T(x, ay + 8, 20, st.seen ? C_TEAL : C_DIM, st.seen ? "Connected. Pick something to download over there" : "Waiting for someone to open the page...");
+}
+
 static void draw_job(float W)
 {
     char b[300], c[64];
@@ -941,6 +1068,7 @@ static void draw_job(float W)
             T(x + 40, y + 96, 20, C_WHITE, b);
             T(x + 40, y + 132, 16, C_DIM, "Nothing was written. Details are in stitch-log.txt.");
         }
+        if (job.ok) T(x + 40, y + 196, 18, C_TEAL, "R1  send it to your iPad");
         TR(x + w - 40, y + 196, 18, C_DIM, "A  OK");
     }
 }
@@ -976,10 +1104,12 @@ static void draw(int sw, int sh, double now)
     else if (tab == TAB_SOUND)
         draw_list(W, 0, auds, nauds, row[tab], pick_a, C_AMBER, "S", "No sounds found on the card",
                   "Copy WAV, AIFF, MP3, M4A or FLAC files anywhere on the SD card.");
-    else draw_save(W);
+    else if (tab == TAB_SAVE) draw_save(W);
+    else draw_send(W, now);
 
     R(0, 700, W, 68, C_PANEL); R(0, 700, W, 1, C_LINE);
-    const char *hint = tab == TAB_SAVE ? "L1/R1 pages   up/down choose   left/right change   B back"
+    const char *hint = tab == TAB_SEND ? "L1/R1 pages   Y look through the card again   B back"
+                     : tab == TAB_SAVE ? "L1/R1 pages   up/down choose   left/right change   B back"
                      : tab == TAB_SOUND ? "A choose   X listen   L1/R1 pages   Y look again   left/right jump"
                                         : "A choose   L1/R1 pages   Y look again   left/right jump";
     T(24, 722, 20, C_TEXT, hint);
@@ -1010,7 +1140,7 @@ static void test_shot(int sw, int sh, const char *name)
 static void tap(int b) { press(b, 0); release(b); }
 static void test_tick(int fr, int sw, int sh)
 {
-    static int wait_result;
+    static int wait_result, sent_at;
     char b[40];
     if (getenv("STITCH_TOUR")) {       /* look at every video, hear every sound, stop some early */
         int n = fr / 60;
@@ -1033,7 +1163,14 @@ static void test_tick(int fr, int sw, int sh)
     case 250: test_shot(sw, sh, "4-save-loop"); tap(B_A); break;
     case 251: test_shot(sw, sh, "5-saving"); wait_result = 1; break;
     }
-    if (wait_result && job.busy == 2) { test_shot(sw, sh, "6-saved"); wait_result = 0; running = 0; }
+    if (wait_result && job.busy == 2) { test_shot(sw, sh, "6-saved"); wait_result = 0; tap(B_R1); sent_at = fr; }
+    if (sent_at && fr == sent_at + 30) test_shot(sw, sh, "7-send");
+    if (sent_at && fr == sent_at + 40 && system("python3 ../test/send-fetch.py &")) { }
+    if (sent_at && fr == sent_at + 130) { test_shot(sw, sh, "8-sending"); tap(B_R1); }
+    if (sent_at && fr == sent_at + 131) test_shot(sw, sh, "9-leaving");
+    if (sent_at && fr == sent_at + 400) test_shot(sw, sh, "10-sent");
+    if (sent_at && fr == sent_at + 410) { tap(B_R1); }
+    if (sent_at && fr == sent_at + 420) { test_shot(sw, sh, "11-left"); running = 0; }
     if (fr > 3000) running = 0;
 }
 #endif
@@ -1150,6 +1287,7 @@ int main(int argc, char **argv)
         job_tick();
         picks_tick();
         listen_tick(now);
+        send_tick();
         level_tick(now, job.busy ? NULL : tab == TAB_SOUND && nauds ? auds[row[TAB_SOUND]].path : pick_a);
         still_tick(now, tab == TAB_VIDEO && !job.busy, sh / 768.f);
         draw(sw, sh, now);
@@ -1162,6 +1300,7 @@ int main(int argc, char **argv)
     }
 
     if (job.busy == 1) { job.cancel = 1; pthread_join(job.th, NULL); }
+    send_stop();
     probe_stop();
     play_end();
     still_collect(1);

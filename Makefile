@@ -6,7 +6,7 @@ ifeq ($(shell uname -m),aarch64)
 CFLAGS += -mcpu=cortex-a53
 endif
 FF  ?= third/ffmpeg-arm64
-SRC  = main.c stitch.c still.c play.c level.c volkeys.c linemix.c hud.c gl.c log.c
+SRC  = main.c stitch.c still.c play.c level.c volkeys.c linemix.c send.c qr.c hud.c gl.c log.c
 FFLIBS = $(FF)/lib/libavformat.a $(FF)/lib/libavcodec.a $(FF)/lib/libswresample.a $(FF)/lib/libswscale.a $(FF)/lib/libavutil.a
 
 stitch: $(SRC) $(wildcard *.h)
@@ -23,7 +23,11 @@ trimui: stitch
 stitchtest: test/stitchtest.c stitch.c level.c stitch.h level.h
 > $(CC) $(CFLAGS) -I$(FF)/include -o $@ test/stitchtest.c stitch.c level.c $(FFLIBS) -lpthread -lm
 
+# the SEND page on its own (test/send-test.py uses it)
+sendtest: test/sendtest.c send.c qr.c send.h qr.h
+> $(CC) $(CFLAGS) -o $@ test/sendtest.c send.c qr.c -lpthread
+
 clean:
-> rm -rf stitch dist stitchtest
+> rm -rf stitch dist stitchtest sendtest
 
 .PHONY: trimui clean

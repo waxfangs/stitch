@@ -6,6 +6,8 @@ STITCH - put your sound under a video, on the TrimUI Brick Pro
    Press X to hear it first; X again, or moving on, stops it.
 3. SAVE page: choose the length and the nudge, then press A.
 
+4. SEND page: get it onto your iPad over Wi-Fi (see below).
+
 The finished video goes in Apps/STITCH/output (st_001.mp4, st_002.mp4 ...).
 The picture is copied exactly as it is, so nothing is lost and it's quick.
 The sound becomes AAC, which plays on every phone, iPad and computer.
@@ -29,6 +31,15 @@ LISTENING
   The volume buttons work on both. On the adapter it starts at a medium level.
   Quiet sounds are played louder than they are, so you can hear them. That's only for
   listening: LOUDNESS decides what goes in the video.
+
+SEND
+  Puts a small web page on your own Wi-Fi with every video and sound on the card.
+  Scan the square code with your iPad's camera (or type the address), then tap Download.
+  - The iPad and the Brick must be on the same Wi-Fi. At work or in public that's often
+    blocked; a phone's hotspot works instead.
+  - Downloads land in the Files app. For Photos: open the video there, Share, Save Video.
+  - The page is only there while SEND is open, and needs the code at the end of the address.
+    Nothing goes out to the internet, and your files can't be changed from it.
 
 BUTTONS
   L1 / R1     change page          A        choose / save
