@@ -305,13 +305,21 @@ static int aud_open(Aud *a, const char *path, char *err, int errn)
     av_channel_layout_default(&a->enc->ch_layout, a->ch);
     a->enc->sample_rate = a->rate;
     a->enc->sample_fmt = AV_SAMPLE_FMT_FLTP;
-    a->enc->bit_rate = a->ch == 1 ? 128000 : 256000;
+    a->enc->bit_rate = a->ch == 1 ? STITCH_KBPS_MONO * 1000 : STITCH_KBPS * 1000;   /* as high as AAC usefully goes */
     a->enc->time_base = (AVRational){ 1, a->rate };
     a->enc->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
     if (avcodec_open2(a->enc, ec, NULL) < 0) { snprintf(err, errn, "Can't start the AAC encoder"); return 0; }
 
     if (swr_alloc_set_opts2(&a->swr, &a->enc->ch_layout, AV_SAMPLE_FMT_FLTP, a->rate,
-                            &a->dec->ch_layout, a->dec->sample_fmt, a->dec->sample_rate, 0, NULL) < 0 || swr_init(a->swr) < 0) {
+                            &a->dec->ch_layout, a->dec->sample_fmt, a->dec->sample_rate, 0, NULL) < 0) {
+        snprintf(err, errn, "Can't convert that sound"); return 0;
+    }
+    /* a longer, finer filter when the rate changes (96k or 22k sounds): cleaner highs, no
+     * aliasing. It costs a little time, only while saving. */
+    av_opt_set_int(a->swr, "filter_size", 64, 0);
+    av_opt_set_int(a->swr, "phase_shift", 12, 0);
+    av_opt_set_double(a->swr, "cutoff", .97, 0);
+    if (swr_init(a->swr) < 0) {
         snprintf(err, errn, "Can't convert that sound"); return 0;
     }
     a->fifo = av_audio_fifo_alloc(AV_SAMPLE_FMT_FLTP, a->ch, 4096);
@@ -374,6 +382,7 @@ int stitch_run(const StitchJob *j, char *err, int errn, double *dur)
     if (!ov || !oa) FAIL("Can't make the new file");
     avcodec_parameters_copy(ov->codecpar, vp);
     ov->codecpar->codec_tag = 0;
+    if (vp->codec_id == AV_CODEC_ID_HEVC) ov->codecpar->codec_tag = MKTAG('h', 'v', 'c', '1');   /* else iPhones and Macs won't play it */
     ov->time_base = vtb;
     AVRational sar = v.f->streams[v.si]->sample_aspect_ratio;
     if (sar.num) ov->sample_aspect_ratio = sar;

@@ -34,6 +34,9 @@ static volatile int quit, src_done, src_bad, fading, gone;
 static Uint32 empty_at;
 static char path[900];
 static int primed;                 /* callback only (reset before the output opens) */
+/* the PREVIEW page: the sound as it will sit in the saved piece (frames at RATE) */
+static long long lead, skip, total;  /* silence in front, cut from the front, whole length (-1: as it comes) */
+static long long placed;             /* frames put in the ring so far, silence included */
 static float gain;                 /* callback only, likewise */
 
 #define VOL_STEPS 20
@@ -60,9 +63,12 @@ static void callback(void *u, Uint8 *stream, int len)
     __atomic_store_n(&ring_r, r, __ATOMIC_RELEASE);
 }
 
-/* waits for room, then adds n frames; 0 if told to stop */
+/* waits for room, then adds n frames; 0 if told to stop (or the piece is full) */
 static int put(const float *s, int n)
 {
+    if (total >= 0 && placed + n > total) n = (int)(total - placed);
+    if (n <= 0) return total < 0 || placed < total;
+    placed += n;
     while (n > 0) {
         unsigned w = ring_w;
         int room = RING - (int)(w - __atomic_load_n(&ring_r, __ATOMIC_ACQUIRE));
@@ -73,6 +79,17 @@ static int put(const float *s, int n)
         memcpy(ring + at * 2, s, (size_t)k * 2 * sizeof(float));
         __atomic_store_n(&ring_w, w + (unsigned)k, __ATOMIC_RELEASE);
         s += k * 2; n -= k;
+    }
+    return total < 0 || placed < total;
+}
+
+static int put_silence(long long n)
+{
+    static const float z[1024 * 2];
+    while (n > 0) {
+        int k = n > 1024 ? 1024 : (int)n;
+        if (!put(z, k)) return 0;
+        n -= k;
     }
     return 1;
 }
@@ -92,7 +109,9 @@ static int resample(SwrContext *swr, const AVFrame *fr)
     int n = swr_convert(swr, out, room, fr ? (const uint8_t **)fr->extended_data : NULL, fr ? fr->nb_samples : 0);
     if (n > 0 && chans == 1) for (int i = n - 1; i >= 0; i--) buf[2 * i] = buf[2 * i + 1] = buf[i];   /* both sides, at its full level */
     if (n > 0 && lift > 0) n = lim_run(&lim, buf, buf + 1, 2, n);
-    return n > 0 ? put(buf, n) : 1;
+    int from = 0;
+    if (n > 0 && skip > 0) { from = skip >= n ? n : (int)skip; skip -= from; }
+    return n > from ? put(buf + from * 2, n - from) : 1;
 }
 
 static void *run(void *arg)
@@ -119,7 +138,8 @@ static void *run(void *arg)
     if (lift > 0) lim_start(&lim, lift);
     if (swr_alloc_set_opts2(&swr, &to, AV_SAMPLE_FMT_FLT, RATE, &dec->ch_layout, dec->sample_fmt, dec->sample_rate, 0, NULL) < 0 ||
         swr_init(swr) < 0) goto done;
-    for (int end = 0; !end && !quit;) {
+    if (lead > 0 && !put_silence(lead)) { bad = 0; goto done; }
+    for (int end = 0; !end && !quit && (total < 0 || placed < total);) {
         if (av_read_frame(f, pk) < 0) { end = 1; avcodec_send_packet(dec, NULL); }
         else {
             if (pk->stream_index == si) avcodec_send_packet(dec, pk);      /* a damaged bit is skipped */
@@ -139,6 +159,7 @@ static void *run(void *arg)
             int n = lim_run(&lim, z, z + 1, 2, LIM_N - 1);
             if (n > 0) put(z, n);
         }
+        if (total > placed) put_silence(total - placed);   /* filled with silence to the video's length */
     }
 done:
     src_bad = bad && !quit;
@@ -245,7 +266,9 @@ void play_stop(void)
     th_on = on = 0;
 }
 
-int play_start(const char *p, float lift_db, char *err, int errn)
+int play_start(const char *p, float lift_db, char *err, int errn) { return play_piece(p, lift_db, 0, -1, err, errn); }
+
+int play_piece(const char *p, float lift_db, double offset, double length, char *err, int errn)
 {
     play_stop();
     if (!SDL_WasInit(SDL_INIT_AUDIO)) {
@@ -259,6 +282,10 @@ int play_start(const char *p, float lift_db, char *err, int errn)
     snprintf(path, sizeof(path), "%s", p);
     ring_w = ring_r = 0;
     lift = lift_db;
+    lead = offset > 0 ? (long long)(offset * RATE + .5) : 0;
+    skip = offset < 0 ? (long long)(-offset * RATE + .5) : 0;
+    total = length > 0 ? (long long)(length * RATE + .5) : -1;
+    placed = 0;
     quit = src_done = src_bad = fading = gone = primed = 0;
     gain = 0;
     empty_at = 0;

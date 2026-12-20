@@ -14,6 +14,8 @@
 #include <fcntl.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
+#include <time.h>
+#include <ctype.h>
 #include <SDL.h>
 #include "glmini.h"
 #include "hud.h"
@@ -28,7 +30,7 @@
 #include "send.h"
 #include "qr.h"
 
-#define VERSION "0.4.0"
+#define VERSION "0.5.0"
 
 enum { B_UP, B_DOWN, B_LEFT, B_RIGHT, B_A, B_B, B_X, B_Y,
        B_L1, B_R1, B_L2, B_R2, B_START, B_SELECT, B_MENU, B_L3, B_COUNT };
@@ -176,8 +178,8 @@ static float K = 1;     /* screen pixels per unit; the screen is 768 units high 
 
 /* ---------- the files on the card ---------- */
 
-enum { TAB_VIDEO, TAB_SOUND, TAB_SAVE, TAB_SEND, TAB_COUNT };
-static const char *TAB_NAME[TAB_COUNT] = { "VIDEO", "SOUND", "SAVE", "SEND" };
+enum { TAB_VIDEO, TAB_SOUND, TAB_PREVIEW, TAB_SAVE, TAB_SEND, TAB_COUNT };
+static const char *TAB_NAME[TAB_COUNT] = { "VIDEO", "SOUND", "PREVIEW", "SAVE", "SEND" };
 static int tab, row[TAB_COUNT];
 
 typedef struct { char *path, *name, *folder; time_t when; long long size; int probed; Probe p; } Item;
@@ -436,14 +438,14 @@ static void level_tick(double now, const char *p)
 }
 
 static void set_want(void);
+static void preview_stop(void);
 static void scan(void)
 {
     probe_stop();
     still_forget();
     level_collect(1);
     for (int i = 0; i < NLEVELS; i++) levels[i].path[0] = 0;
-    play_stop();
-    watch_stop();
+    preview_stop();
     for (int i = 0; i < nvids; i++) { free(vids[i].path); free(vids[i].name); free(vids[i].folder); }
     for (int i = 0; i < nauds; i++) { free(auds[i].path); free(auds[i].name); free(auds[i].folder); }
     nvids = nauds = 0;
@@ -461,6 +463,9 @@ static void scan(void)
     if (pthread_create(&prober, NULL, probe_run, NULL) != 0) { probe_running = 0; prober = 0; }
 }
 
+static const char *base(const char *p);
+static struct { int on, want, dirty, silent; double changed, len; } pv;    /* the PREVIEW page */
+
 /* ---------- the saving ---------- */
 
 static struct {
@@ -470,7 +475,7 @@ static struct {
     volatile float progress;
     int ok;
     double dur, t0, took;
-    char err[200], out[700], name[64], video[900], audio[900];
+    char err[200], out[700], name[128], video[900], audio[900];
     int fit, offset_ms, loud;
 } job;
 
@@ -489,25 +494,105 @@ static const char *FIT_SAYS[FIT_COUNT] = { "Sound is cut, or filled with silence
                                            "Video loops (or is cut) to fit the sound",
                                            "Ends when the shorter one ends" };
 
+/* ---------- the name of the saved video ---------- */
+
+enum { N_BOTH, N_DATE, N_NUMBER, N_OWN, N_COUNT };
+static const char *NAME_STYLE[N_COUNT] = { "Video + sound", "Date + time", "Numbered", "Your own" };
+static int name_style;
+static char own_name[48];
+
+static void name_load(void)
+{
+    FILE *f = fopen("name.cfg", "r");
+    if (!f) return;
+    char line[120];
+    while (fgets(line, sizeof(line), f)) {
+        line[strcspn(line, "\r\n")] = 0;
+        if (!strncmp(line, "style=", 6)) { name_style = atoi(line + 6); if (name_style < 0 || name_style >= N_COUNT) name_style = N_BOTH; }
+        else if (!strncmp(line, "own=", 4)) snprintf(own_name, sizeof(own_name), "%s", line + 4);
+    }
+    fclose(f);
+}
+
+static void name_save(void)
+{
+    FILE *f = fopen("name.cfg", "w");
+    if (!f) return;
+    fprintf(f, "style=%d\nown=%s\n", name_style, own_name);
+    fclose(f);
+}
+
+/* a file's name without its folder or ending, safe on any phone, computer or website:
+ * letters, digits, spaces, - and _ only, at most max letters */
+static void clean_name(char *o, int on, const char *in, int max, int cut_ending)
+{
+    char t[300];
+    snprintf(t, sizeof(t), "%s", in);
+    char *dot = cut_ending ? strrchr(t, '.') : NULL;
+    if (dot && dot != t) *dot = 0;
+    int n = 0;
+    for (const char *c = t; *c && n < on - 1 && n < max; c++) {
+        char ch = isalnum((unsigned char)*c) || *c == '-' || *c == ' ' ? *c : '_';
+        if ((ch == '_' || ch == ' ') && (!n || o[n - 1] == '_' || o[n - 1] == ' ')) continue;    /* no doubles, none in front */
+        o[n++] = ch;
+    }
+    while (n && (o[n - 1] == '_' || o[n - 1] == ' ')) n--;
+    o[n] = 0;
+}
+
+/* the name it would be saved as (with .mp4); the first that isn't taken in the output folder */
+static void name_for(char *name, int nn)
+{
+    char stem[100], a[40], b[40];
+    if (name_style == N_BOTH) {
+        clean_name(a, sizeof(a), pick_v[0] ? base(pick_v) : "video", 28, 1);
+        clean_name(b, sizeof(b), pick_a[0] ? base(pick_a) : "sound", 28, 1);
+        snprintf(stem, sizeof(stem), "%s_%s", a[0] ? a : "video", b[0] ? b : "sound");
+    } else if (name_style == N_DATE) {
+        time_t t = time(NULL);
+        struct tm tm;
+        localtime_r(&t, &tm);
+        strftime(stem, sizeof(stem), "st_%Y-%m-%d_%H%M", &tm);
+    } else if (name_style == N_OWN) {
+        clean_name(stem, sizeof(stem), own_name, 47, 0);
+        if (!stem[0]) snprintf(stem, sizeof(stem), "untitled");
+    } else snprintf(stem, sizeof(stem), "st");
+    char path[900];
+    for (int n = 1; n < 10000; n++) {
+        if (name_style == N_NUMBER) snprintf(name, nn, "%s_%03d.mp4", stem, n);
+        else if (n == 1) snprintf(name, nn, "%s.mp4", stem);
+        else snprintf(name, nn, "%s_%d.mp4", stem, n);      /* already taken: a number goes on the end */
+        snprintf(path, sizeof(path), "%s/%s", out_dir, name);
+        if (access(path, F_OK) != 0) return;
+    }
+}
+
+/* the same, looked up at most once a second for the screen */
+static const char *name_shown(double now)
+{
+    static char shown[128], key[2000];
+    static double at = -9;
+    char k[2000];
+    snprintf(k, sizeof(k), "%d|%s|%s|%s", name_style, own_name, pick_v, pick_a);
+    if (strcmp(k, key) || now - at > 1) { name_for(shown, sizeof(shown)); snprintf(key, sizeof(key), "%s", k); at = now; }
+    return shown;
+}
+
 static void start_save(void)
 {
     if (job.busy == 1) return;
     if (!pick_v[0]) { say("Pick a video first"); return; }
     if (!pick_a[0]) { say("Pick a sound first"); return; }
-    play_stop();
-    watch_stop();
+    preview_stop();
     mkdir(out_dir, 0755);
-    int n;
-    for (n = 1; n < 10000; n++) {
-        snprintf(job.name, sizeof(job.name), "st_%03d.mp4", n);
-        snprintf(job.out, sizeof(job.out), "%s/%s", out_dir, job.name);
-        if (access(job.out, F_OK) != 0) break;
-    }
+    name_for(job.name, sizeof(job.name));
+    snprintf(job.out, sizeof(job.out), "%s/%s", out_dir, job.name);
     snprintf(job.video, sizeof(job.video), "%s", pick_v);
     snprintf(job.audio, sizeof(job.audio), "%s", pick_a);
     job.fit = fit; job.offset_ms = offset_ms; job.loud = loud;
     job.done = job.cancel = 0; job.progress = 0; job.ok = 0; job.err[0] = 0;
     job.t0 = clock_now();
+    pv.want = 0;
     nlog("saving %s: video %s, sound %s, %s, nudge %+d ms%s", job.name, job.video, job.audio, FIT_NAME[fit], offset_ms, loud ? ", louder" : "");
     if (pthread_create(&job.th, NULL, job_run, NULL) != 0) { say("Couldn't start saving"); return; }
     job.busy = 1;
@@ -526,7 +611,8 @@ static void job_tick(void)
 
 /* ---------- the screen state ---------- */
 
-enum { S_LENGTH, S_NUDGE, S_LOUD, S_GO, S_COUNT };
+enum { S_NAME, S_LENGTH, S_NUDGE, S_LOUD, S_GO, S_COUNT };
+enum { P_COUNT = 3 };      /* the PREVIEW page's rows: LENGTH, NUDGE and LOUDNESS, as on SAVE */
 
 static void set_want(void)
 {
@@ -628,8 +714,8 @@ static void listen(void)
 static void listen_tick(double now)
 {
     char err[100];
-    if (play_on() && (tab != TAB_SOUND || job.busy || !nauds || strcmp(play_path(), auds[row[TAB_SOUND]].path))) play_stop();
-    if (play_tick(err, sizeof(err))) say("%s", err);
+    if (play_on() && !pv.on && (tab != TAB_SOUND || job.busy || !nauds || strcmp(play_path(), auds[row[TAB_SOUND]].path))) play_stop();
+    if (play_tick(err, sizeof(err))) { say("%s", err); pv.want = 0; }     /* a problem: the preview doesn't go round again */
     int steps = volkeys_poll(now);       /* always read, so old presses don't pile up */
     if (steps && play_on_adapter()) say("Volume %d%%", play_volume(steps));
 }
@@ -653,9 +739,14 @@ static void watch_x(void)
 static void watch_tick(void)
 {
     if (!watch_on()) return;
-    if (tab != TAB_VIDEO || job.busy || !nvids || strcmp(watch_path(), vids[row[TAB_VIDEO]].path)) { watch_stop(); return; }
+    if (!pv.on && (tab != TAB_VIDEO || job.busy || !nvids || strcmp(watch_path(), vids[row[TAB_VIDEO]].path))) { watch_stop(); return; }
     char why[60];
-    if (watch_failed(why, sizeof(why))) { watch_stop(); say("Can't play that one: %s", why); return; }
+    if (watch_failed(why, sizeof(why))) {
+        if (pv.on) { preview_stop(); pv.want = 0; }
+        watch_stop();
+        say("Can't play that one: %s", why);
+        return;
+    }
     int w, h;
     const uint8_t *px = watch_take(&w, &h, &wv.pos);
     if (!px) return;
@@ -674,6 +765,65 @@ static void watch_tick(void)
     wv.w = w; wv.h = h;
 }
 
+/* ---------- PREVIEW: the piece as it will be saved, picture and sound together ---------- */
+
+#define PV_X 24                     /* the picture's place, in units */
+#define PV_Y 74
+#define PV_W 620
+#define PV_H 465
+
+/* how long the saved piece will be; 0 while that isn't known yet */
+static double piece_len(void)
+{
+    if (pick_vp.ok != 1 || pick_ap.ok != 1 || pick_vp.dur <= 0 || pick_ap.dur <= 0) return 0;
+    double a = pick_ap.dur + offset_ms / 1000.0, v = pick_vp.dur;
+    double d = fit == FIT_VIDEO ? v : fit == FIT_AUDIO ? a : (a < v ? a : v);
+    return d > 0 ? d : 0;
+}
+
+/* the picture follows the sound; what's heard now left the Brick a moment ago */
+static double preview_clock(void)
+{
+    double t = play_pos() - .03;
+    return t < 0 ? 0 : t;
+}
+
+static void preview_stop(void)
+{
+    if (pv.on) { play_stop(); watch_stop(); }
+    pv.on = pv.dirty = pv.silent = 0;
+}
+
+static void preview_start(void)
+{
+    preview_stop();
+    pv.len = piece_len();
+    if (pv.len <= 0) return;
+    char err[100];
+    float lift = !loud ? 0 : level_known(pick_a) ? level_of(pick_a) : -1;
+    wv.w = 0; wv.pos = 0;
+    if (!play_piece(pick_a, lift, offset_ms / 1000.0, pv.len, err, sizeof(err))) {
+        say("%s: showing the picture only", err);           /* no sound output: the picture on its own */
+        if (watch_start(pick_v, (int)(PV_W * K), (int)(PV_H * K))) pv.on = pv.silent = 1;
+        return;
+    }
+    if (!watch_follow(pick_v, (int)(PV_W * K), (int)(PV_H * K), preview_clock)) { play_stop(); say("Can't play that video"); return; }
+    pv.on = 1;
+}
+
+/* a setting changed: it starts again with it, once the buttons rest a moment */
+static void preview_changed(void) { if (pv.on) { pv.dirty = 1; pv.changed = clock_now(); } }
+
+static void preview_tick(double now)
+{
+    if (tab != TAB_PREVIEW || job.busy) { preview_stop(); return; }
+    int ready = pick_v[0] && pick_a[0] && piece_len() > 0;
+    if (!pv.want || !ready) { preview_stop(); return; }
+    if (!pv.on) { preview_start(); return; }
+    if (pv.dirty && now - pv.changed > .35) { preview_start(); return; }
+    if (!pv.silent && !play_on()) preview_start();          /* the end of the piece: round again */
+}
+
 static void nudge(int by)
 {
     offset_ms += by;
@@ -681,11 +831,91 @@ static void nudge(int by)
     if (offset_ms < -60000) offset_ms = -60000;
 }
 
+/* ---------- typing a name: a small keyboard ---------- */
+
+static const char *KB_ROW[] = { "1234567890", "qwertyuiop", "asdfghjkl-", "zxcvbnm_" };
+#define KB_ROWS 4
+enum { K_CAPS, K_SPACE, K_DEL, K_DONE, K_ACTIONS };
+static const char *KB_ACT[K_ACTIONS] = { "ABC", "space", "delete", "done" };
+static struct { int on, r, c, caps; char text[48]; } kb;
+
+static int kb_len(int r) { return r < KB_ROWS ? (int)strlen(KB_ROW[r]) : K_ACTIONS; }
+
+static void kb_open(void)
+{
+    char now[128];
+    name_for(now, sizeof(now));                 /* starts from the name it would have now */
+    char *e = strrchr(now, '.');
+    if (e) *e = 0;
+    snprintf(kb.text, sizeof(kb.text), "%s", name_style == N_OWN ? own_name : now);
+    kb.on = 1; kb.r = 1; kb.c = 0;
+}
+
+static void kb_type(char ch)
+{
+    size_t n = strlen(kb.text);
+    if (n < sizeof(kb.text) - 1) { kb.text[n] = ch; kb.text[n + 1] = 0; }
+}
+
+static void kb_done(void)
+{
+    char c[48];
+    clean_name(c, sizeof(c), kb.text, 47, 0);
+    kb.on = 0;
+    if (!c[0]) { say("No name typed: nothing changed"); return; }
+    snprintf(own_name, sizeof(own_name), "%s", c);
+    name_style = N_OWN;
+    name_save();
+}
+
+static void kb_press(int b, int rep)
+{
+    int n = kb_len(kb.r);
+    switch (b) {
+    case B_UP: case B_DOWN: {
+        int was = kb_len(kb.r);
+        kb.r = (kb.r + (b == B_DOWN ? 1 : KB_ROWS)) % (KB_ROWS + 1);
+        int now = kb_len(kb.r);
+        if (now != was) kb.c = kb.c * now / was;          /* about the same place across */
+        if (kb.c >= now) kb.c = now - 1;
+        break;
+    }
+    case B_LEFT: kb.c = (kb.c + n - 1) % n; break;
+    case B_RIGHT: kb.c = (kb.c + 1) % n; break;
+    case B_A:
+        if (kb.r < KB_ROWS) { char ch = KB_ROW[kb.r][kb.c]; kb_type(kb.caps && isalpha((unsigned char)ch) ? (char)toupper((unsigned char)ch) : ch); }
+        else if (rep) break;
+        else if (kb.c == K_CAPS) kb.caps = !kb.caps;
+        else if (kb.c == K_SPACE) kb_type(' ');
+        else if (kb.c == K_DEL) { size_t l = strlen(kb.text); if (l) kb.text[l - 1] = 0; }
+        else kb_done();
+        break;
+    case B_B: { size_t l = strlen(kb.text); if (l) kb.text[l - 1] = 0; else if (!rep) kb.on = 0; break; }   /* empty: B leaves */
+    case B_X: if (!rep) kb_type(' '); break;
+    case B_Y: if (!rep) kb.caps = !kb.caps; break;
+    case B_START: if (!rep) kb_done(); break;
+    case B_SELECT: case B_MENU: if (!rep) kb.on = 0; break;
+    }
+}
+
+/* the settings that are on both PREVIEW and SAVE */
+static void setting(int which, int d, int rep, int b)
+{
+    if (which == S_NAME && !rep) { name_style = (name_style + N_COUNT + d) % N_COUNT; name_save(); }
+    else if (which == S_LENGTH && !rep) { fit = (fit + FIT_COUNT + d) % FIT_COUNT; preview_changed(); }
+    else if (which == S_NUDGE) {
+        double h = clock_now() - held_since[b];
+        nudge(d * (h > 2.5 ? 100 : h > 1.2 ? 50 : 10));
+        preview_changed();
+    } else if (which == S_LOUD && !rep) { loud = !loud; preview_changed(); }
+}
+
 static void press(int b, int rep)
 {
     if (b < 0) return;
     if (!rep) { held[b] = 1; held_since[b] = repeat_at[b] = clock_now(); }
     if (b == B_L3) { if (!rep) light_next(); return; }
+    if (kb.on) { kb_press(b, rep); return; }
     if (job.busy == 1) {                              /* while saving: only B (stop) */
         if (b == B_B && !rep) { job.cancel = 1; say("Stopping..."); }
         return;
@@ -697,20 +927,17 @@ static void press(int b, int rep)
         }
         return;
     }
-    int n = tab == TAB_VIDEO ? nvids : tab == TAB_SOUND ? nauds : tab == TAB_SAVE ? S_COUNT : 0;
+    int n = tab == TAB_VIDEO ? nvids : tab == TAB_SOUND ? nauds : tab == TAB_PREVIEW ? P_COUNT : tab == TAB_SAVE ? S_COUNT : 0;
+    int which = tab == TAB_SAVE ? row[tab] : tab == TAB_PREVIEW ? row[tab] + S_LENGTH : -1;   /* the setting that's highlighted */
     switch (b) {
-    case B_L1: if (!rep && may_leave()) tab = (tab + TAB_COUNT - 1) % TAB_COUNT; break;
-    case B_R1: if (!rep && may_leave()) tab = (tab + 1) % TAB_COUNT; break;
+    case B_L1: if (!rep && may_leave()) { tab = (tab + TAB_COUNT - 1) % TAB_COUNT; if (tab == TAB_PREVIEW) pv.want = 1; } break;
+    case B_R1: if (!rep && may_leave()) { tab = (tab + 1) % TAB_COUNT; if (tab == TAB_PREVIEW) pv.want = 1; } break;
     case B_UP: if (n) row[tab] = (row[tab] + n - 1) % n; break;
     case B_DOWN: if (n) row[tab] = (row[tab] + 1) % n; break;
     case B_LEFT: case B_RIGHT: {
         int d = b == B_RIGHT ? 1 : -1;
-        if (tab == TAB_SAVE && row[tab] == S_LENGTH && !rep) fit = (fit + FIT_COUNT + d) % FIT_COUNT;
-        else if (tab == TAB_SAVE && row[tab] == S_NUDGE) {
-            double h = clock_now() - held_since[b];
-            nudge(d * (h > 2.5 ? 100 : h > 1.2 ? 50 : 10));
-        } else if (tab == TAB_SAVE && row[tab] == S_LOUD) { if (!rep) loud = !loud;
-        } else if (tab != TAB_SAVE && n && !rep) {   /* a page at a time */
+        if (which >= 0) setting(which, d, rep, b);
+        else if ((tab == TAB_VIDEO || tab == TAB_SOUND) && n && !rep) {   /* a page at a time */
             row[tab] += d * 10;
             if (row[tab] < 0) row[tab] = 0;
             if (row[tab] >= n) row[tab] = n - 1;
@@ -719,34 +946,39 @@ static void press(int b, int rep)
     }
     case B_A:
         if (rep) break;
-        if (tab < TAB_SAVE && (tab == TAB_VIDEO ? nvids : nauds)) {
+        if ((tab == TAB_VIDEO && nvids) || (tab == TAB_SOUND && nauds)) {
             Item *it = &(tab == TAB_VIDEO ? vids : auds)[row[tab]];
             if (it->probed && !it->p.ok) { say("Can't use that one: %s", it->p.desc); break; }
         }
         if (tab == TAB_VIDEO && nvids) {
             choose(&vids[row[tab]], 1);
             say("Video: %s", vids[row[tab]].name);
-            tab = pick_a[0] ? TAB_SAVE : TAB_SOUND;
+            tab = pick_a[0] ? TAB_PREVIEW : TAB_SOUND;
+            pv.want = 1;                              /* both chosen: the preview starts by itself */
         } else if (tab == TAB_SOUND && nauds) {
             choose(&auds[row[tab]], 0);
             say("Sound: %s", auds[row[tab]].name);
-            tab = TAB_SAVE;
-            if (!pick_v[0]) tab = TAB_VIDEO;
+            tab = pick_v[0] ? TAB_PREVIEW : TAB_VIDEO;
+            pv.want = 1;
+        } else if (tab == TAB_PREVIEW) {
+            pv.want = !pv.want;
         } else if (tab == TAB_SAVE) {
             if (row[tab] == S_GO) start_save();
+            else if (row[tab] == S_NAME) kb_open();
             else if (row[tab] == S_LENGTH) fit = (fit + 1) % FIT_COUNT;
             else if (row[tab] == S_LOUD) loud = !loud;
             else row[tab] = S_GO;
         }
         break;
-    case B_B: if (!rep && tab > 0 && may_leave()) tab--; break;
+    case B_B: if (!rep && tab > 0 && may_leave()) { tab--; if (tab == TAB_PREVIEW) pv.want = 1; } break;
     case B_X:
         if (rep) break;
         if (tab == TAB_SAVE) { offset_ms = 0; say("Nudge back to 0"); }
+        else if (tab == TAB_PREVIEW) pv.want = !pv.want;
         else if (tab == TAB_SOUND) listen();
         else if (tab == TAB_VIDEO) watch_x();
         break;
-    case B_Y: if (!rep && tab != TAB_SAVE) { scan(); if (tab == TAB_SEND) { send_err[0] = 0; send_offer(); } say("Looked through the card again: %d videos, %d sounds", nvids, nauds); } break;
+    case B_Y: if (!rep && tab != TAB_SAVE && tab != TAB_PREVIEW) { scan(); if (tab == TAB_SEND) { send_err[0] = 0; send_offer(); } say("Looked through the card again: %d videos, %d sounds", nvids, nauds); } break;
     case B_START: if (!rep && tab != TAB_SEND) start_save(); break;
     }
     set_want();
@@ -761,7 +993,7 @@ static void repeats(double now)
     for (int i = 0; i < 4; i++) {
         int b = rb[i];
         if (!held[b] || now - held_since[b] < .35) continue;
-        double gap = (b == B_LEFT || b == B_RIGHT) && tab == TAB_SAVE ? .05 : .07;
+        double gap = (b == B_LEFT || b == B_RIGHT) && (tab == TAB_SAVE || tab == TAB_PREVIEW) && !kb.on ? .05 : .07;
         if (now - repeat_at[b] >= gap) { repeat_at[b] = now; press(b, 1); }
     }
     if (held[B_L2] && held[B_R2] && now - (held_since[B_L2] > held_since[B_R2] ? held_since[B_L2] : held_since[B_R2]) > .8) {
@@ -963,73 +1195,182 @@ static void draw_list(float W, int isv, Item *list, int n, int r, const char *pi
     pthread_mutex_unlock(&mu);
 }
 
-static void draw_save(float W)
+static const char *FIT_SHORT[FIT_COUNT] = { "sound cut or filled to the video", "video loops to fit the sound", "ends with the shorter one" };
+
+/* one setting's row (on SAVE and PREVIEW): label, < value >, a line under it */
+static void draw_setting(int which, float x, float y, float w, float h, int sel, float vsize, float nsize, int compact)
+{
+    char b[300];
+    static const char *labels[S_COUNT] = { "NAME", "LENGTH", "NUDGE", "LOUDNESS", "" };
+    if (sel) { R(x - 16, y, w + 32, h, 0xffb02e20u); R(x - 16, y, 4, h, C_AMBER); }
+    float vx = compact ? x : x + 190, vy = compact ? y + 30 : y + 6, ny = compact ? y + 30 + vsize + 10 : y + 44, nw = compact ? w : w - 190;
+    T(x, y + 12, 17, sel ? C_AMBER : C_DIM, labels[which]);
+    const char *note = "";
+    uint32_t ncol = C_DIM;
+    if (which == S_NAME) {
+        snprintf(b, sizeof(b), "<  %s  >", NAME_STYLE[name_style]);
+        T(vx, vy, vsize, sel ? C_WHITE : C_TEXT, b);
+        return;     /* its line is drawn by draw_save, it needs the time */
+    } else if (which == S_LENGTH) {
+        snprintf(b, sizeof(b), "<  %s  >", FIT_NAME[fit]);
+        note = compact ? FIT_SHORT[fit] : FIT_SAYS[fit];
+    } else if (which == S_NUDGE) {
+        snprintf(b, sizeof(b), "<  %+.2f s  >", offset_ms / 1000.0);
+        note = offset_ms > 0 ? (compact ? "sound starts later" : "Sound starts later than the picture   (X: back to 0)")
+             : offset_ms < 0 ? (compact ? "sound earlier, its start cut" : "Sound starts earlier (its start is cut)   (X: back to 0)")
+             : (compact ? "together   (hold to move faster)" : "Sound and picture start together   (hold to move faster)");
+    } else {
+        int known = pick_a[0] && level_known(pick_a);
+        float db = known ? level_of(pick_a) : 0;
+        snprintf(b, sizeof(b), "%s", loud ? "<  Louder  >" : "<  As it is  >");
+        static char nb[120];
+        if (!pick_a[0]) snprintf(nb, sizeof(nb), "%s", loud ? "Lifts a quiet sound to a good level" : "The sound keeps its own level");
+        else if (!known) snprintf(nb, sizeof(nb), "Listening to how loud it is...");
+        else if (db < 1) snprintf(nb, sizeof(nb), "Loud enough already%s", loud ? ": nothing changes" : "");
+        else if (loud) snprintf(nb, sizeof(nb), "Lifted by %.0f dB (your file isn't changed)", db);
+        else if (db >= 4) { snprintf(nb, sizeof(nb), "A quiet one: Louder lifts it %.0f dB", db); ncol = C_AMBER; }
+        else snprintf(nb, sizeof(nb), "The sound keeps its own level");
+        note = nb;
+    }
+    T(vx, vy, vsize, sel ? C_WHITE : C_TEXT, b);
+    snprintf(b, sizeof(b), "%s", note); fit_text(b, nsize, nw);
+    T(vx, ny, nsize, ncol, b);
+}
+
+static void draw_save(float W, double now)
 {
     char b[1000], c[64];
-    float lx = 40, vx = 230, y = 92;
+    float lx = 40, vx = 230, y = 80, rw = W - 2 * lx;
     int r = row[TAB_SAVE];
     /* what's going in */
     T(lx, y + 4, 17, C_DIM, "VIDEO");
     if (pick_v[0]) {
-        snprintf(b, sizeof(b), "%s", base(pick_v)); fit_text(b, 24, W - vx - 180); T(vx, y, 24, C_TEXT, b);
-        mmss(c, sizeof(c), pick_vp.dur); TR(W - 40, y + 2, 22, C_TEAL, c);
-    } else T(vx, y, 24, C_DIM, "none yet: L1 to pick one");
-    y += 50;
+        snprintf(b, sizeof(b), "%s", base(pick_v)); fit_text(b, 22, W - vx - 180); T(vx, y, 22, C_TEXT, b);
+        mmss(c, sizeof(c), pick_vp.dur); TR(W - 40, y + 2, 20, C_TEAL, c);
+    } else T(vx, y, 22, C_DIM, "none yet: L1 to pick one");
+    y += 38;
     T(lx, y + 4, 17, C_DIM, "SOUND");
     if (pick_a[0]) {
-        snprintf(b, sizeof(b), "%s", base(pick_a)); fit_text(b, 24, W - vx - 180); T(vx, y, 24, C_TEXT, b);
-        mmss(c, sizeof(c), pick_ap.dur); TR(W - 40, y + 2, 22, C_AMBER, c);
-    } else T(vx, y, 24, C_DIM, "none yet: L1 to pick one");
-    y += 70;
-    R(lx - 16, y - 16, W - 2 * lx + 32, 1, C_LINE);
+        snprintf(b, sizeof(b), "%s", base(pick_a)); fit_text(b, 22, W - vx - 180); T(vx, y, 22, C_TEXT, b);
+        mmss(c, sizeof(c), pick_ap.dur); TR(W - 40, y + 2, 20, C_AMBER, c);
+    } else T(vx, y, 22, C_DIM, "none yet: L1 to pick one");
+    y += 52;
+    R(lx - 16, y - 12, rw + 32, 1, C_LINE);
 
     /* the choices */
-    const char *labels[S_COUNT] = { "LENGTH", "NUDGE", "LOUDNESS", "" };
+    const float rh = 80;
     for (int i = 0; i < S_COUNT; i++) {
-        float ry = y + i * 92;
-        int s = i == r;
+        float ry = y + i * rh;
+        int sel = i == r;
         if (i == S_GO) {
             int ready = pick_v[0] && pick_a[0];
-            uint32_t col = !ready ? C_LINE : s ? C_AMBER : 0x8a6a2aff;
-            R(lx - 16, ry, W - 2 * lx + 32, 70, s && ready ? 0xffb02e30u : 0);
-            F(lx - 16, ry, W - 2 * lx + 32, 70, col);
+            uint32_t col = !ready ? C_LINE : sel ? C_AMBER : 0x8a6a2aff;
+            R(lx - 16, ry, rw + 32, 64, sel && ready ? 0xffb02e30u : 0);
+            F(lx - 16, ry, rw + 32, 64, col);
             const char *m = ready ? "SAVE  -  press A" : "pick a video and a sound first";
-            T(W / 2 - TW(28, m) / 2, ry + 18, 28, ready ? (s ? C_AMBER : C_TEXT) : C_DIM, m);
+            T(W / 2 - TW(28, m) / 2, ry + 15, 28, ready ? (sel ? C_AMBER : C_TEXT) : C_DIM, m);
             continue;
         }
-        if (s) { R(lx - 16, ry, W - 2 * lx + 32, 76, 0xffb02e20u); R(lx - 16, ry, 4, 76, C_AMBER); }
-        T(lx, ry + 12, 17, s ? C_AMBER : C_DIM, labels[i]);
-        if (i == S_LENGTH) {
-            snprintf(b, sizeof(b), "<  %s  >", FIT_NAME[fit]);
-            T(vx, ry + 6, 26, s ? C_WHITE : C_TEXT, b);
-            T(vx, ry + 44, 17, C_DIM, FIT_SAYS[fit]);
-        } else if (i == S_LOUD) {
-            int known = pick_a[0] && level_known(pick_a);
-            float db = known ? level_of(pick_a) : 0;
-            T(vx, ry + 6, 26, s ? C_WHITE : C_TEXT, loud ? "<  Louder  >" : "<  As it is  >");
-            if (!pick_a[0]) snprintf(b, sizeof(b), "%s", loud ? "Lifts a quiet sound to a good level" : "The sound keeps its own level");
-            else if (!known) snprintf(b, sizeof(b), "Listening to how loud it is...");
-            else if (db < 1) snprintf(b, sizeof(b), "This sound is loud enough already%s", loud ? ": nothing changes" : "");
-            else if (loud) snprintf(b, sizeof(b), "Lifted by %.0f dB. Your own file isn't changed", db);
-            else if (db >= 4) snprintf(b, sizeof(b), "This one is quiet: Louder would lift it by %.0f dB", db);
-            else snprintf(b, sizeof(b), "The sound keeps its own level");
-            T(vx, ry + 44, 17, !loud && db >= 4 ? C_AMBER : C_DIM, b);
-        } else {
-            snprintf(b, sizeof(b), "<  %+.2f s  >", offset_ms / 1000.0);
-            T(vx, ry + 6, 26, s ? C_WHITE : C_TEXT, b);
-            T(vx, ry + 44, 17, C_DIM, offset_ms > 0 ? "Sound starts later than the picture   (X: back to 0)"
-                                     : offset_ms < 0 ? "Sound starts earlier (its start is cut)   (X: back to 0)"
-                                     : "Sound and picture start together   (hold to move faster)");
+        draw_setting(i, lx, ry, rw, rh - 6, sel, 26, 17, 0);
+        if (i == S_NAME) {
+            snprintf(b, sizeof(b), "%s", name_shown(now)); fit_text(b, 17, rw - 190 - 150);
+            float w = T(vx, ry + 44, 17, C_TEAL, b);
+            T(vx + w + 16, ry + 44, 17, C_DIM, sel ? "A: type your own" : "");
         }
     }
-    /* how long it'll be */
-    if (pick_v[0] && pick_a[0] && pick_vp.dur > 0 && pick_ap.dur > 0) {
-        double a = pick_ap.dur + offset_ms / 1000.0, v = pick_vp.dur;
-        double d = fit == FIT_VIDEO ? v : fit == FIT_AUDIO ? a : (a < v ? a : v);
+    y += S_GO * rh + 78;
+    /* how long, and how good */
+    double d = piece_len();
+    if (d > 0) {
         mmss(c, sizeof(c), d);
-        snprintf(b, sizeof(b), "The new video will be about %s long", c);
-        T(W / 2 - TW(18, b) / 2, y + S_GO * 92 + 84, 18, C_DIM, b);
+        snprintf(b, sizeof(b), "About %s long.   Picture copied exactly, nothing lost.   Sound: AAC %d kbps.", c, STITCH_KBPS);
+    } else snprintf(b, sizeof(b), "Picture copied exactly, nothing lost.   Sound: AAC %d kbps.", STITCH_KBPS);
+    fit_text(b, 17, rw);
+    T(W / 2 - TW(17, b) / 2, y, 17, C_DIM, b);
+}
+
+static void draw_preview(float W, double now)
+{
+    (void)now;
+    char b[200], c[32], e[32];
+    float px = PV_X, py = PV_Y, rx = PV_X + PV_W + 30, rw = W - rx - 24;
+    R(px, py, PV_W, PV_H, 0x000000ff);
+    int ready = pick_v[0] && pick_a[0];
+    double len = piece_len();
+    if (!ready || len <= 0) {
+        const char *m = !pick_v[0] ? "Pick a video first (L1)" : !pick_a[0] ? "Pick a sound first (L1)"
+                       : pick_ap.ok == 1 && pick_ap.dur > 0 && pick_vp.dur > 0 ? "The nudge cuts off the whole sound" : "Looking at the files...";
+        T(px + (PV_W - TW(22, m)) / 2, py + PV_H / 2 - 14, 22, C_DIM, m);
+    } else if (pv.on && wv.w) {
+        float w = wv.w / K, h = wv.h / K;
+        hud_image(wv.tex, (int)((px + (PV_W - w) / 2) * K), (int)((py + (PV_H - h) / 2) * K), wv.w, wv.h);
+    } else {
+        Still *s = still_for(pick_v);
+        if (s && s->w) {        /* the still from the VIDEO page, until it plays */
+            float w = s->w / K, h = s->h / K, k = w / h > (float)PV_W / PV_H ? PV_W / w : PV_H / h;
+            hud_image(s->tex, (int)((px + (PV_W - w * k) / 2) * K), (int)((py + (PV_H - h * k) / 2) * K), (int)(w * k * K), (int)(h * k * K));
+        }
+        const char *m = pv.want ? "starting..." : "X  play";
+        float tw = TW(24, m) + 40;
+        R(px + (PV_W - tw) / 2, py + PV_H / 2 - 24, tw, 48, 0x09090ae0u);
+        T(px + (PV_W - tw) / 2 + 20, py + PV_H / 2 - 13, 24, pv.want ? C_DIM : C_WHITE, m);
     }
+    /* where it is in the piece */
+    double at = pv.on && !pv.silent ? preview_clock() : 0;
+    if (at > len) at = len;
+    float by = py + PV_H + 12;
+    R(px, by, PV_W, 8, 0x1c1c20ff);
+    if (offset_ms > 0 && len > 0) R(px, by, PV_W * (float)(offset_ms / 1000.0 / len > 1 ? 1 : offset_ms / 1000.0 / len), 8, 0x3a3a40ff);   /* silence in front */
+    if (len > 0) R(px, by, PV_W * (float)(at / len), 8, C_TEAL);
+    mmss(c, sizeof(c), at < .5 ? .01 : at); mmss(e, sizeof(e), len);
+    snprintf(b, sizeof(b), "%s / %s", pv.on ? c : "0:00", e);
+    T(px, by + 18, 20, pv.on ? C_TEAL : C_DIM, b);
+    TR(px + PV_W, by + 18, 20, pv.on ? C_TEAL : C_TEXT, pv.on ? "X  stop" : "X  play");
+    if (pv.dirty) T(px + 170, by + 20, 17, C_DIM, "starting again...");
+
+    /* the quick changes */
+    for (int i = 0; i < P_COUNT; i++)
+        draw_setting(S_LENGTH + i, rx, PV_Y + i * 110, rw, 100, row[TAB_PREVIEW] == i, 22, 15, 1);
+    float y = PV_Y + P_COUNT * 110 + 20;
+    R(rx - 16, y - 10, rw + 32, 1, C_LINE);
+    T(rx, y + 6, 17, C_DIM, "Changes start it again.");
+    T(rx, y + 32, 17, C_DIM, "What you see is what's saved.");
+    T(rx, y + 74, 20, C_AMBER, "START  save it");
+    snprintf(b, sizeof(b), "as %s", name_shown(now)); fit_text(b, 15, rw);
+    T(rx, y + 104, 15, C_TEAL, b);
+}
+
+static void draw_kb(float W)
+{
+    char b[80];
+    float w = 760, x = W / 2 - w / 2, y = 150, h = 470;
+    R(0, 0, W, 768, 0x000000b0u);
+    R(x, y, w, h, 0x09090afau);
+    F(x, y, w, h, C_AMBER);
+    T(x + 30, y + 22, 20, C_AMBER, "NAME THE VIDEO");
+    R(x + 30, y + 58, w - 60, 48, 0x1c1c20ff);
+    snprintf(b, sizeof(b), "%s", kb.text); fit_text(b, 26, w - 140);
+    float tw = T(x + 44, y + 66, 26, C_WHITE, b);
+    if ((int)(clock_now() * 2) % 2 == 0) R(x + 46 + tw, y + 68, 3, 28, C_AMBER);
+    TR(x + w - 44, y + 74, 17, C_DIM, ".mp4");
+    float ky = y + 126, kw = (w - 60) / 10.f, kh = 52;
+    for (int r = 0; r <= KB_ROWS; r++) {
+        int n = kb_len(r);
+        float cw = r < KB_ROWS ? kw : (w - 60) / K_ACTIONS;
+        for (int c = 0; c < n; c++) {
+            float cx = x + 30 + c * cw, cy = ky + r * (kh + 6);
+            int sel = kb.r == r && kb.c == c;
+            R(cx + 2, cy, cw - 4, kh, sel ? 0xffb02e40u : 0x1c1c20ff);
+            if (sel) F(cx + 2, cy, cw - 4, kh, C_AMBER);
+            if (r < KB_ROWS) {
+                char ch = KB_ROW[r][c];
+                b[0] = kb.caps && isalpha((unsigned char)ch) ? (char)toupper((unsigned char)ch) : ch; b[1] = 0;
+            } else snprintf(b, sizeof(b), "%s", c == K_CAPS && kb.caps ? "abc" : KB_ACT[c]);
+            float sz = r < KB_ROWS ? 26 : 20;
+            T(cx + (cw - TW(sz, b)) / 2, cy + (kh - sz) / 2 - 2, sz, sel ? C_WHITE : C_TEXT, b);
+        }
+    }
+    T(x + 30, y + h - 34, 16, C_DIM, "A type   B delete   X space   Y capitals   START done");
 }
 
 static void draw_send(float W, double now)
@@ -1099,7 +1440,8 @@ static void draw_job(float W)
     if (job.busy == 1) {
         F(x, y, w, h, C_AMBER);
         T(x + 40, y + 34, 30, C_AMBER, job.cancel ? "STOPPING" : "SAVING");
-        TR(x + w - 40, y + 40, 20, C_DIM, job.name);
+        snprintf(b, sizeof(b), "%s", job.name); fit_text(b, 20, w - 280);
+        TR(x + w - 40, y + 40, 20, C_DIM, b);
         R(x + 40, y + 104, w - 80, 26, 0x1c1c20ff);
         R(x + 40, y + 104, (w - 80) * job.progress, 26, C_AMBER);
         snprintf(b, sizeof(b), "%d%%", (int)(job.progress * 100));
@@ -1110,7 +1452,7 @@ static void draw_job(float W)
         if (job.ok) {
             T(x + 40, y + 34, 30, C_TEAL, "SAVED");
             mmss(c, sizeof(c), job.dur);
-            snprintf(b, sizeof(b), "%s   %s long", job.name, c);
+            snprintf(b, sizeof(b), "%s   %s long", job.name, c); fit_text(b, 24, w - 80);
             T(x + 40, y + 92, 24, C_WHITE, b);
             snprintf(b, sizeof(b), "in Apps/STITCH/%s", out_dir);
             T(x + 40, y + 132, 18, C_TEXT, b);
@@ -1158,16 +1500,19 @@ static void draw(int sw, int sh, double now)
     else if (tab == TAB_SOUND)
         draw_list(W, 0, auds, nauds, row[tab], pick_a, C_AMBER, "S", "No sounds found on the card",
                   "Copy WAV, AIFF, MP3, M4A or FLAC files anywhere on the SD card.");
-    else if (tab == TAB_SAVE) draw_save(W);
+    else if (tab == TAB_PREVIEW) draw_preview(W, now);
+    else if (tab == TAB_SAVE) draw_save(W, now);
     else draw_send(W, now);
 
     R(0, 700, W, 68, C_PANEL); R(0, 700, W, 1, C_LINE);
     const char *hint = tab == TAB_SEND ? "L1/R1 pages   Y look through the card again   B back"
                      : tab == TAB_SAVE ? "L1/R1 pages   up/down choose   left/right change   B back"
+                     : tab == TAB_PREVIEW ? "X play/stop   up/down choose   left/right change   START save   L1/R1 pages"
                      : tab == TAB_SOUND ? "A choose   X listen   L1/R1 pages   Y look again   left/right jump"
                                         : "A choose   X play   L1/R1 pages   Y look again   left/right jump";
     T(24, 722, 20, C_TEXT, hint);
     TR(W - 24, 725, 16, C_DIM, "hold L2+R2 to quit");
+    if (kb.on) draw_kb(W);
     if (job.busy) draw_job(W);
     if (toast[0] && now < toast_until && !job.busy) {
         snprintf(b, sizeof(b), "%s", toast); fit_text(b, 22, W - 64);
@@ -1214,9 +1559,13 @@ static void test_tick(int fr, int sw, int sh)
     case 70: tap(B_X); break;
     case 130: test_shot(sw, sh, "2-sound-playing"); tap(B_DOWN); break;
     case 150: test_shot(sw, sh, "2-sound"); tap(B_X); break;
-    case 160: tap(B_A); break;
-    case 170: tap(B_DOWN); for (int i = 0; i < 25; i++) tap(B_RIGHT); break;
-    case 240: test_shot(sw, sh, "3-save"); tap(B_UP); tap(B_RIGHT); tap(B_DOWN); tap(B_DOWN); tap(B_A); tap(B_DOWN); tap(B_L3); tap(B_L3); break;
+    case 160: tap(B_A); break;                                   /* both chosen: PREVIEW, playing */
+    case 200: test_shot(sw, sh, "2b-preview"); tap(B_DOWN); for (int i = 0; i < 25; i++) tap(B_RIGHT); break;
+    case 230: test_shot(sw, sh, "2c-preview-nudged"); tap(B_R1); break;
+    case 235: tap(B_A); break;                                   /* NAME: the keyboard */
+    case 236: tap(B_B); tap(B_B); tap(B_A); tap(B_START); break;
+    case 238: test_shot(sw, sh, "2d-named"); tap(B_LEFT); break;  /* and back to Numbered */
+    case 240: test_shot(sw, sh, "3-save"); tap(B_DOWN); tap(B_RIGHT); tap(B_DOWN); tap(B_DOWN); tap(B_A); tap(B_DOWN); tap(B_L3); tap(B_L3); break;
     case 250: test_shot(sw, sh, "4-save-loop"); tap(B_A); break;
     case 251: test_shot(sw, sh, "5-saving"); wait_result = 1; break;
     }
@@ -1246,6 +1595,7 @@ int main(int argc, char **argv)
     nlog("STITCH %s", VERSION);
     stitch_quiet();
     load_config();
+    name_load();
     if (!search_dir[0]) {
         struct stat st;
         snprintf(search_dir, sizeof(search_dir), "%s", stat("/mnt/SDCARD", &st) == 0 ? "/mnt/SDCARD" : "..");
@@ -1344,10 +1694,11 @@ int main(int argc, char **argv)
         job_tick();
         picks_tick();
         listen_tick(now);
+        preview_tick(now);
         watch_tick();
         send_tick();
         level_tick(now, job.busy ? NULL : tab == TAB_SOUND && nauds ? auds[row[TAB_SOUND]].path : pick_a);
-        still_tick(now, tab == TAB_VIDEO && !job.busy, sh / 768.f);
+        still_tick(now, (tab == TAB_VIDEO || tab == TAB_PREVIEW) && !job.busy, sh / 768.f);
         draw(sw, sh, now);
 #ifdef STITCH_TEST
         { static int tf; test_tick(++tf, sw, sh); }

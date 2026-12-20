@@ -5,6 +5,9 @@
 #include <stdint.h>
 
 int  watch_start(const char *path, int maxw, int maxh);  /* stops what was playing; 0 if it can't */
+/* the PREVIEW page: the same, but each picture is due when clock() (seconds into the
+ * piece, from the sound) reaches it, so the picture follows the sound */
+int  watch_follow(const char *path, int maxw, int maxh, double (*clock)(void));
 void watch_stop(void);
 int  watch_on(void);                                     /* 1 from watch_start to watch_stop */
 const char *watch_path(void);

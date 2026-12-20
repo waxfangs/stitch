@@ -5,6 +5,9 @@
 
 /* lift: dB to make it louder by, or -1 if that isn't known yet */
 int  play_start(const char *path, float lift, char *err, int errn);  /* stops what was playing; 0 and err if it can't */
+/* the PREVIEW page: offset > 0 puts that many seconds of silence in front, < 0 cuts that
+ * much from its start; length > 0 cuts it there, or fills it up with silence */
+int  play_piece(const char *path, float lift, double offset, double length, char *err, int errn);
 void play_stop(void);                                    /* fades out quickly */
 int  play_on(void);                                      /* 1 while a sound is playing */
 const char *play_path(void);

@@ -4,6 +4,10 @@
 #ifndef STITCH_CORE_H
 #define STITCH_CORE_H
 
+/* the sound's quality in the saved file (AAC, kbit/s) */
+#define STITCH_KBPS 320
+#define STITCH_KBPS_MONO 160
+
 enum { FIT_VIDEO, FIT_AUDIO, FIT_SHORTER, FIT_COUNT };   /* how long the result is */
 
 typedef struct {

@@ -21,6 +21,7 @@ static struct {
     int on, quit, failed;
     char path[900], why[60];
     int maxw, maxh;
+    double (*clock)(void);      /* PREVIEW: the sound's clock leads; NULL: the picture keeps its own time */
     Shot q[AHEAD];
     int first, n;               /* the waiting ones */
 } w = { .mu = PTHREAD_MUTEX_INITIALIZER, .room = PTHREAD_COND_INITIALIZER };
@@ -31,6 +32,9 @@ static double now_s(void)
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return ts.tv_sec + ts.tv_nsec * 1e-9;
 }
+
+/* the time pictures are due by: the sound's place in the piece, or the wall clock */
+static double clk(void) { return w.clock ? w.clock() : now_s(); }
 
 static int quitting(void)
 {
@@ -93,14 +97,15 @@ static void *run(void *arg)
             if (t < 0) t = 0;
             got++;
             last_t = t;
-            double now = now_s();
-            if (zero < 0) zero = now - t;
+            double now = clk();
+            if (zero < 0) zero = w.clock ? 0 : now - t;          /* following the sound: the piece starts at 0 */
             double late = now - (zero + t);
             /* can't keep up: first leave out pictures nothing else needs, then some of the
              * showing, and if that isn't enough let it play slower rather than stop */
             p.dec->skip_frame = late > .15 ? AVDISCARD_NONREF : AVDISCARD_DEFAULT;
-            if (late > .5) { zero += late; slow += late; late = 0; p.dec->skip_loop_filter = AVDISCARD_ALL; }
-            if (late > .06 && now - last_put < .2) { missed++; av_frame_unref(fr); continue; }
+            if (late > .5 && !w.clock) { zero += late; slow += late; late = 0; p.dec->skip_loop_filter = AVDISCARD_ALL; }
+            if (late > .5) p.dec->skip_loop_filter = AVDISCARD_ALL;    /* following the sound: it catches up instead */
+            if (late > .06 && now_s() - last_put < .2) { missed++; av_frame_unref(fr); continue; }
             Shot *s = next_place();
             if (!s) goto done;
             AVRational sar = fr->sample_aspect_ratio.num ? fr->sample_aspect_ratio : p.st->sample_aspect_ratio;
@@ -137,9 +142,12 @@ done:
     return NULL;
 }
 
-int watch_start(const char *path, int maxw, int maxh)
+int watch_start(const char *path, int maxw, int maxh) { return watch_follow(path, maxw, maxh, NULL); }
+
+int watch_follow(const char *path, int maxw, int maxh, double (*clock)(void))
 {
     watch_stop();
+    w.clock = clock;
     snprintf(w.path, sizeof(w.path), "%s", path);
     w.maxw = maxw; w.maxh = maxh;
     w.quit = w.failed = w.first = w.n = 0;
@@ -179,7 +187,7 @@ static void drop_first(void) { w.first = (w.first + 1) % AHEAD; w.n--; pthread_c
 const uint8_t *watch_take(int *ww, int *hh, double *pos)
 {
     const uint8_t *px = NULL;
-    double now = now_s();
+    double now = clk();
     pthread_mutex_lock(&w.mu);
     while (w.n > 1 && w.q[(w.first + 1) % AHEAD].due <= now) drop_first();    /* a newer one is due too */
     if (w.n && w.q[w.first].due <= now) {
